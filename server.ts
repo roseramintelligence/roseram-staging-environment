@@ -7,7 +7,6 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
-import { createServer as createViteServer } from "vite";
 import { renderTrainingFluidMp4 } from "./src/lib/trainingServerRenderer";
 
 dotenv.config();
@@ -135,6 +134,34 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
   });
+
+  // Allowlisted pre-rendered production MP4 episodes
+  const PREBUILT_EPISODES: Record<string, string> = {
+    ep1: "super-intelligence-ep1-roseram.mp4",
+    ep2: "super-intelligence-ep2-roseram.mp4",
+    ep3: "super-intelligence-ep3-roseram.mp4",
+    ep4: "super-intelligence-ep4-roseram.mp4",
+    ep5: "super-intelligence-ep5-roseram.mp4",
+    ep6: "super-intelligence-ep6-roseram.mp4",
+    ep7: "super-intelligence-ep7-roseram.mp4",
+    ep8: "super-intelligence-ep8-roseram.mp4",
+    ep9: "super-intelligence-ep9-roseram.mp4",
+    ep10: "super-intelligence-ep10-roseram.mp4",
+    ep11: "super-intelligence-ep11-roseram.mp4",
+    ep12: "super-intelligence-ep12-roseram.mp4",
+    ep13: "super-intelligence-ep13-roseram.mp4",
+    ep14: "super-intelligence-ep14-roseram.mp4",
+    ep15: "super-intelligence-ep15-roseram.mp4",
+    ep16: "super-intelligence-ep16-roseram.mp4",
+  };
+
+  const resolvePublicAsset = (filename: string): string | null => {
+    const candidates = [
+      path.resolve(__dirname, "public/assets", filename),
+      path.resolve(__dirname, "dist/assets", filename),
+    ];
+    return candidates.find((p) => existsSync(p)) ?? null;
+  };
 
   app.post("/api/tts/synthesize", async (req, res) => {
     try {
@@ -317,47 +344,13 @@ async function startServer() {
           audioPath = path.join(tempDir, `custom_audio.${safeExt}`);
           await fs.writeFile(audioPath, Buffer.from(cleanB64, "base64"));
         } else {
-          const relAsset =
-            episodeId === "ep16"
-              ? "assets/super-intelligence-ep16-roseram.mp3"
-              : episodeId === "ep15"
-                ? "assets/super-intelligence-ep15-roseram.mp3"
-              : episodeId === "ep14"
-                ? "assets/super-intelligence-ep14-roseram.mp3"
-              : episodeId === "ep13"
-                ? "assets/super-intelligence-ep13-roseram.mp3"
-              : episodeId === "ep12"
-                ? "assets/super-intelligence-ep12-roseram.mp3"
-              : episodeId === "ep11"
-                ? "assets/super-intelligence-ep11-roseram.mp3"
-                : episodeId === "ep10"
-                  ? "assets/super-intelligence-ep10-roseram.mp3"
-                : episodeId === "ep9"
-                  ? "assets/super-intelligence-ep9-roseram.mp3"
-              : episodeId === "ep8"
-                ? "assets/super-intelligence-ep8-roseram.mp3"
-                : episodeId === "ep7"
-                ? "assets/super-intelligence-ep7-roseram.mp3"
-                : episodeId === "ep6"
-                  ? "assets/super-intelligence-ep6-roseram.mp3"
-                  : episodeId === "ep5"
-                    ? "assets/super-intelligence-ep5-roseram.mp3"
-                    : episodeId === "ep4"
-                      ? "assets/super-intelligence-ep4-roseram.mp3"
-                      : episodeId === "ep3"
-                        ? "assets/super-intelligence-ep3-roseram.mp3"
-                        : episodeId === "ep2"
-                          ? "assets/super-intelligence-ep2-roseram.mp3"
-                          : "assets/aistudio/super-intelligence-ep1-roseram_7e973327.mp3";
-          const defaultPublic = path.resolve(__dirname, "public", relAsset);
-          const defaultDist = path.resolve(__dirname, "dist", relAsset);
-          if (existsSync(defaultPublic)) {
-            audioPath = defaultPublic;
-          } else if (existsSync(defaultDist)) {
-            audioPath = defaultDist;
+          const mp4Filename = PREBUILT_EPISODES[String(episodeId)];
+          const mp4Path = mp4Filename ? resolvePublicAsset(mp4Filename) : null;
+          if (mp4Path) {
+            audioPath = mp4Path;
           } else {
             return res.status(404).json({
-              error: "Default voiceover MP3 not found on server.",
+              error: "Default voiceover media not found on server.",
             });
           }
         }
@@ -583,24 +576,72 @@ async function startServer() {
     }
   };
 
-  // Instant streaming & download routes for pre-rendered production MP4 episodes (allowlisted)
-  const PREBUILT_EPISODES: Record<string, string> = {
-    ep1: "super-intelligence-ep1-roseram.mp4",
-    ep2: "super-intelligence-ep2-roseram.mp4",
-    ep3: "super-intelligence-ep3-roseram.mp4",
-    ep4: "super-intelligence-ep4-roseram.mp4",
-    ep5: "super-intelligence-ep5-roseram.mp4",
-    ep6: "super-intelligence-ep6-roseram.mp4",
-    ep7: "super-intelligence-ep7-roseram.mp4",
-    ep8: "super-intelligence-ep8-roseram.mp4",
-    ep9: "super-intelligence-ep9-roseram.mp4",
-    ep10: "super-intelligence-ep10-roseram.mp4",
-    ep11: "super-intelligence-ep11-roseram.mp4",
-    ep12: "super-intelligence-ep12-roseram.mp4",
-    ep13: "super-intelligence-ep13-roseram.mp4",
-    ep14: "super-intelligence-ep14-roseram.mp4",
-    ep15: "super-intelligence-ep15-roseram.mp4",
-    ep16: "super-intelligence-ep16-roseram.mp4",
+  // Cached on-demand MP3 extraction from bundled MP4 masters eliminates ~267 MB of duplicate audio files in public/assets
+  const audioCacheDir = path.join(os.tmpdir(), "roseram-audio-cache");
+  const audioExtractInFlight = new Map<string, Promise<string>>();
+
+  const ensureExtractedMp3 = async (
+    cacheKey: string,
+    sourceMp4Path: string
+  ): Promise<string> => {
+    const safeKey = cacheKey.replace(/[^a-zA-Z0-9_-]+/g, "-");
+    const targetPath = path.join(audioCacheDir, `${safeKey}.mp3`);
+    if (existsSync(targetPath)) return targetPath;
+
+    const existingJob = audioExtractInFlight.get(safeKey);
+    if (existingJob) return existingJob;
+
+    const job = (async () => {
+      await fs.mkdir(audioCacheDir, { recursive: true });
+      const tmpOut = path.join(
+        audioCacheDir,
+        `${safeKey}.${Date.now()}.tmp.mp3`
+      );
+      await new Promise<void>((resolve, reject) => {
+        const proc = spawn(
+          "ffmpeg",
+          [
+            "-y",
+            "-threads",
+            "1",
+            "-v",
+            "error",
+            "-i",
+            sourceMp4Path,
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            tmpOut,
+          ],
+          { stdio: ["ignore", "ignore", "pipe"] }
+        );
+        let stderr = "";
+        proc.stderr.on("data", (d: Buffer) => {
+          stderr = (stderr + d.toString()).slice(-600);
+        });
+        proc.on("error", reject);
+        proc.on("close", (code) =>
+          code === 0
+            ? resolve()
+            : reject(new Error(`Audio extract failed (${code}): ${stderr}`))
+        );
+      });
+      await fs.rename(tmpOut, targetPath);
+      return targetPath;
+    })();
+
+    audioExtractInFlight.set(safeKey, job);
+    try {
+      return await job;
+    } finally {
+      audioExtractInFlight.delete(safeKey);
+    }
   };
 
   app.get("/api/video/stream/:episodeId", async (req, res) => {
@@ -608,11 +649,7 @@ async function startServer() {
     if (!filename) {
       return res.status(404).json({ error: "Episode video not found." });
     }
-    const candidates = [
-      path.resolve(__dirname, "public/assets", filename),
-      path.resolve(__dirname, "dist/assets", filename),
-    ];
-    const filePath = candidates.find((p) => existsSync(p));
+    const filePath = resolvePublicAsset(filename);
     if (!filePath) {
       return res.status(404).json({ error: "Rendered MP4 asset not found." });
     }
@@ -624,121 +661,55 @@ async function startServer() {
     if (!filename) {
       return res.status(404).json({ error: "Episode video not found." });
     }
-    const candidates = [
-      path.resolve(__dirname, "public/assets", filename),
-      path.resolve(__dirname, "dist/assets", filename),
-    ];
-    const filePath = candidates.find((p) => existsSync(p));
+    const filePath = resolvePublicAsset(filename);
     if (!filePath) {
       return res.status(404).json({ error: "Rendered MP4 asset not found." });
     }
     return streamMediaWithRanges(req, res, filePath, "video/mp4", filename);
   });
 
-  // Instant streaming & download routes for pre-rendered episode MP3 voiceovers (allowlisted)
-  const PREBUILT_AUDIO: Record<string, { relPath: string; downloadName: string }> = {
-    ep1: {
-      relPath: "assets/aistudio/super-intelligence-ep1-roseram_7e973327.mp3",
-      downloadName: "super-intelligence-ep1-roseram.mp3",
-    },
-    ep2: {
-      relPath: "assets/super-intelligence-ep2-roseram.mp3",
-      downloadName: "super-intelligence-ep2-roseram.mp3",
-    },
-    ep3: {
-      relPath: "assets/super-intelligence-ep3-roseram.mp3",
-      downloadName: "super-intelligence-ep3-roseram.mp3",
-    },
-    ep4: {
-      relPath: "assets/super-intelligence-ep4-roseram.mp3",
-      downloadName: "super-intelligence-ep4-roseram.mp3",
-    },
-    ep5: {
-      relPath: "assets/super-intelligence-ep5-roseram.mp3",
-      downloadName: "super-intelligence-ep5-roseram.mp3",
-    },
-    ep6: {
-      relPath: "assets/super-intelligence-ep6-roseram.mp3",
-      downloadName: "super-intelligence-ep6-roseram.mp3",
-    },
-    ep7: {
-      relPath: "assets/super-intelligence-ep7-roseram.mp3",
-      downloadName: "super-intelligence-ep7-roseram.mp3",
-    },
-    ep8: {
-      relPath: "assets/super-intelligence-ep8-roseram.mp3",
-      downloadName: "super-intelligence-ep8-roseram.mp3",
-    },
-    ep9: {
-      relPath: "assets/super-intelligence-ep9-roseram.mp3",
-      downloadName: "super-intelligence-ep9-roseram.mp3",
-    },
-    ep10: {
-      relPath: "assets/super-intelligence-ep10-roseram.mp3",
-      downloadName: "super-intelligence-ep10-roseram.mp3",
-    },
-    ep11: {
-      relPath: "assets/super-intelligence-ep11-roseram.mp3",
-      downloadName: "super-intelligence-ep11-roseram.mp3",
-    },
-    ep12: {
-      relPath: "assets/super-intelligence-ep12-roseram.mp3",
-      downloadName: "super-intelligence-ep12-roseram.mp3",
-    },
-    ep13: {
-      relPath: "assets/super-intelligence-ep13-roseram.mp3",
-      downloadName: "super-intelligence-ep13-roseram.mp3",
-    },
-    ep14: {
-      relPath: "assets/super-intelligence-ep14-roseram.mp3",
-      downloadName: "super-intelligence-ep14-roseram.mp3",
-    },
-    ep15: {
-      relPath: "assets/super-intelligence-ep15-roseram.mp3",
-      downloadName: "super-intelligence-ep15-roseram.mp3",
-    },
-    ep16: {
-      relPath: "assets/super-intelligence-ep16-roseram.mp3",
-      downloadName: "super-intelligence-ep16-roseram.mp3",
-    },
-  };
-
   app.get("/api/audio/stream/:episodeId", async (req, res) => {
-    const entry = PREBUILT_AUDIO[req.params.episodeId];
-    if (!entry) {
+    const epId = req.params.episodeId;
+    const mp4Name = PREBUILT_EPISODES[epId];
+    if (!mp4Name) {
       return res.status(404).json({ error: "Episode audio not found." });
     }
-    const candidates = [
-      path.resolve(__dirname, "public", entry.relPath),
-      path.resolve(__dirname, "dist", entry.relPath),
-    ];
-    const filePath = candidates.find((p) => existsSync(p));
-    if (!filePath) {
-      return res.status(404).json({ error: "Episode MP3 asset not found." });
+    const mp4Path = resolvePublicAsset(mp4Name);
+    if (!mp4Path) {
+      return res.status(404).json({ error: "Episode media asset not found." });
     }
-    return streamMediaWithRanges(req, res, filePath, "audio/mpeg");
+    try {
+      const mp3Path = await ensureExtractedMp3(`podcast-${epId}`, mp4Path);
+      return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
+    } catch (err) {
+      console.error("[Audio Stream Extract Error]", err);
+      return res.status(500).json({ error: "Could not prepare episode audio." });
+    }
   });
 
   app.get("/api/audio/download/:episodeId", async (req, res) => {
-    const entry = PREBUILT_AUDIO[req.params.episodeId];
-    if (!entry) {
+    const epId = req.params.episodeId;
+    const mp4Name = PREBUILT_EPISODES[epId];
+    if (!mp4Name) {
       return res.status(404).json({ error: "Episode audio not found." });
     }
-    const candidates = [
-      path.resolve(__dirname, "public", entry.relPath),
-      path.resolve(__dirname, "dist", entry.relPath),
-    ];
-    const filePath = candidates.find((p) => existsSync(p));
-    if (!filePath) {
-      return res.status(404).json({ error: "Episode MP3 asset not found." });
+    const mp4Path = resolvePublicAsset(mp4Name);
+    if (!mp4Path) {
+      return res.status(404).json({ error: "Episode media asset not found." });
     }
-    return streamMediaWithRanges(
-      req,
-      res,
-      filePath,
-      "audio/mpeg",
-      entry.downloadName
-    );
+    try {
+      const mp3Path = await ensureExtractedMp3(`podcast-${epId}`, mp4Path);
+      return streamMediaWithRanges(
+        req,
+        res,
+        mp3Path,
+        "audio/mpeg",
+        `super-intelligence-${epId}-roseram.mp3`
+      );
+    } catch (err) {
+      console.error("[Audio Download Extract Error]", err);
+      return res.status(500).json({ error: "Could not prepare episode MP3." });
+    }
   });
 
   // =========================================================================
@@ -753,19 +724,15 @@ async function startServer() {
     "build-a-small-routine",
   ]);
 
-  const resolveTrainingAsset = (slug: string, ext: "mp4" | "mp3") => {
+  const resolveTrainingVideoAsset = (slug: string) => {
     if (!PREBUILT_TRAINING_SLUGS.has(slug)) return null;
-    const filename = `training-${slug}.${ext}`;
-    const candidates = [
-      path.resolve(__dirname, "public/assets", filename),
-      path.resolve(__dirname, "dist/assets", filename),
-    ];
-    const filePath = candidates.find((p) => existsSync(p));
+    const filename = `training-${slug}.mp4`;
+    const filePath = resolvePublicAsset(filename);
     return filePath ? { filePath, filename } : null;
   };
 
   app.get("/api/training/video/stream/:slug", async (req, res) => {
-    const found = resolveTrainingAsset(req.params.slug, "mp4");
+    const found = resolveTrainingVideoAsset(req.params.slug);
     if (!found) {
       return res.status(404).json({ error: "Training video not found." });
     }
@@ -773,7 +740,7 @@ async function startServer() {
   });
 
   app.get("/api/training/video/download/:slug", async (req, res) => {
-    const found = resolveTrainingAsset(req.params.slug, "mp4");
+    const found = resolveTrainingVideoAsset(req.params.slug);
     if (!found) {
       return res.status(404).json({ error: "Training video not found." });
     }
@@ -787,25 +754,39 @@ async function startServer() {
   });
 
   app.get("/api/training/audio/stream/:slug", async (req, res) => {
-    const found = resolveTrainingAsset(req.params.slug, "mp3");
+    const slug = req.params.slug;
+    const found = resolveTrainingVideoAsset(slug);
     if (!found) {
       return res.status(404).json({ error: "Training voiceover not found." });
     }
-    return streamMediaWithRanges(req, res, found.filePath, "audio/mpeg");
+    try {
+      const mp3Path = await ensureExtractedMp3(`training-${slug}`, found.filePath);
+      return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
+    } catch (err) {
+      console.error("[Training Audio Extract Error]", err);
+      return res.status(500).json({ error: "Could not prepare training audio." });
+    }
   });
 
   app.get("/api/training/audio/download/:slug", async (req, res) => {
-    const found = resolveTrainingAsset(req.params.slug, "mp3");
+    const slug = req.params.slug;
+    const found = resolveTrainingVideoAsset(slug);
     if (!found) {
       return res.status(404).json({ error: "Training voiceover not found." });
     }
-    return streamMediaWithRanges(
-      req,
-      res,
-      found.filePath,
-      "audio/mpeg",
-      `roseram-${found.filename}`
-    );
+    try {
+      const mp3Path = await ensureExtractedMp3(`training-${slug}`, found.filePath);
+      return streamMediaWithRanges(
+        req,
+        res,
+        mp3Path,
+        "audio/mpeg",
+        `roseram-training-${slug}.mp3`
+      );
+    } catch (err) {
+      console.error("[Training Audio Download Error]", err);
+      return res.status(500).json({ error: "Could not prepare training MP3." });
+    }
   });
 
   app.post(
@@ -851,7 +832,7 @@ async function startServer() {
           audioPath = path.join(tempDir, `voice.${safeExt}`);
           await fs.writeFile(audioPath, Buffer.from(clean, "base64"));
         } else if (usePrebuiltAudio) {
-          const prebuilt = resolveTrainingAsset(safeSlug, "mp3");
+          const prebuilt = resolveTrainingVideoAsset(safeSlug);
           if (prebuilt) audioPath = prebuilt.filePath;
         }
 
@@ -868,7 +849,7 @@ async function startServer() {
           width: 1920,
           height: 1080,
           fps: 20,
-          crf: 21,
+          crf: 24,
           showCaptions: Boolean(showCaptions),
           showHud: Boolean(showHud),
         });
@@ -906,25 +887,21 @@ async function startServer() {
     }
   );
 
-  // Fast cached waveform peaks extraction via local FFmpeg (avoids 600MB+ browser decodeAudioData RAM spikes on 30-min MP3s)
+  // Fast cached waveform peaks extraction via local FFmpeg directly from bundled MP4 masters
   const peaksCache = new Map<string, { durationSec: number; peaks: number[] }>();
   app.get("/api/audio/peaks/:episodeId", async (req, res) => {
     const epId = req.params.episodeId;
-    const entry = PREBUILT_AUDIO[epId];
-    if (!entry) {
+    const mp4Name = PREBUILT_EPISODES[epId];
+    if (!mp4Name) {
       return res.status(404).json({ error: "Episode audio not found." });
     }
     const cached = peaksCache.get(epId);
     if (cached) {
       return res.json(cached);
     }
-    const candidates = [
-      path.resolve(__dirname, "public", entry.relPath),
-      path.resolve(__dirname, "dist", entry.relPath),
-    ];
-    const filePath = candidates.find((p) => existsSync(p));
+    const filePath = resolvePublicAsset(mp4Name);
     if (!filePath) {
-      return res.status(404).json({ error: "Episode MP3 asset not found." });
+      return res.status(404).json({ error: "Episode media asset not found." });
     }
     try {
       const sampleRate = 2000;
@@ -990,6 +967,7 @@ async function startServer() {
     existsSync(distIndexPath) && process.env.FORCE_VITE_DEV !== "true";
 
   if (!useBuiltBundle) {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

@@ -116,7 +116,10 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       );
       if (found) return found;
     }
-    return ROSERAM_TRAINING_LESSONS[0];
+    return (
+      ROSERAM_TRAINING_LESSONS.find((l) => l.prebuiltReady) ??
+      ROSERAM_TRAINING_LESSONS[0]
+    );
   }, [initialLessonSlug]);
 
   const [activeChapter, setActiveChapter] = useState<TrainingChapterId>(

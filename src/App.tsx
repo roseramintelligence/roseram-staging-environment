@@ -90,10 +90,9 @@ export default function App() {
     if (typeof window !== "undefined") {
       const p = window.location.pathname.toLowerCase();
       if (p.startsWith("/training")) return "training";
-      if (p.startsWith("/podcast") || p.startsWith("/video")) return "video";
       if (p.startsWith("/voiceover")) return "voiceover";
     }
-    return "training";
+    return "video";
   });
   const [trainingExportSignal, setTrainingExportSignal] = useState<number>(0);
   const initialTrainingSlug = useMemo(() => {

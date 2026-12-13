@@ -35,8 +35,9 @@ export default defineConfig(() => {
     },
     build: {
       // Media assets live in public/assets and are served via /api/video/* and /api/audio/*
-      // Skipping public copy keeps dist/ under 2 MB instead of duplicating 300+ MB of MP3/MP4 files.
+      // Skipping public copy keeps dist/ under 2.5 MB instead of duplicating media files.
       copyPublicDir: false,
+      sourcemap: false,
     },
     server: {
       allowedHosts: true as const,
