@@ -1,0 +1,6 @@
+{
+  "name": "Roseram Voice Studio",
+  "description": "Free MP3 voiceover studio and podcast mastering workspace pre-loaded with Super Intelligence Episode One by Roseram.com.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
