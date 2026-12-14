@@ -7,7 +7,15 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
-import { renderTrainingFluidMp4 } from "./src/lib/trainingServerRenderer";
+import { renderTrainingFluidMp4 } from "./src/lib/trainingServerRenderer.ts";
+import {
+  getDeepDiveStudioState,
+  startOneHourDeepDiveBuild,
+  getLocalDeepDiveFilePath,
+  clearLocalDeepDiveFile,
+  saveYouTubeEmbed,
+  removeYouTubeEmbed,
+} from "./src/lib/trainingDeepDiveEngine.ts";
 
 dotenv.config();
 
@@ -716,20 +724,67 @@ async function startServer() {
   // ROSERAM TRAINING STUDIO ROUTES (/api/training/*)
   // =========================================================================
   const PREBUILT_TRAINING_SLUGS = new Set([
+    // Chapter 1: Find your unfair advantage
     "choose-one-goal",
     "find-your-first-audience",
     "shape-a-simple-offer",
     "how-models-work",
     "workspace-first-plan",
     "build-a-small-routine",
+    // Chapter 2: From blank page to working parts
+    "html-css-javascript",
+    "choose-a-stack",
+    "build-one-component",
+    "test-and-fix",
+    "connect-tools-safely",
+    "hosting-and-env",
+    // Chapter 3: Make the work worth doing
+    "launch-a-small-site",
+    "choose-your-work-path",
+    "choose-a-business-type",
+    "measure-and-improve",
+    "compare-agentic-tools",
+    "make-your-first-ai-project",
+    // Chapter 4: Earn attention. Build trust.
+    "partner-link-and-offer",
+    "partner-creative-and-caption",
+    "partner-publish-and-schedule",
+    "partner-understand-reports",
+    "partner-improve-campaign",
+    "partner-launch-checklist",
+  ]);
+
+  const ALLOWED_TRAINING_THEMES = new Set([
+    "volcanic-ember",
+    "editorial-ivory",
+    "emerald-atelier",
+    "blueprint-cobalt",
+    "studio-sand",
+    "midnight-plum",
+    "arctic-slate",
+    "graphite-gold",
   ]);
 
   const resolveTrainingVideoAsset = (slug: string) => {
     if (!PREBUILT_TRAINING_SLUGS.has(slug)) return null;
-    const filename = `training-${slug}.mp4`;
-    const filePath = resolvePublicAsset(filename);
-    return filePath ? { filePath, filename } : null;
+    const deepDivePath = getLocalDeepDiveFilePath(slug);
+    if (deepDivePath) {
+      return {
+        filePath: deepDivePath,
+        filename: `training-${slug}-1hr-1080p.mp4`,
+      };
+    }
+    const fallbackName = `training-${slug}.mp4`;
+    const fallbackPath = resolvePublicAsset(fallbackName);
+    return fallbackPath ? { filePath: fallbackPath, filename: fallbackName } : null;
   };
+
+  app.get("/assets/training-:slug.mp4", async (req, res, next) => {
+    const slug = req.params.slug.replace(/-1hr$/, "");
+    const found = resolveTrainingVideoAsset(slug);
+    if (!found) return next();
+    return streamMediaWithRanges(req, res, found.filePath, "video/mp4");
+  });
 
   app.get("/api/training/video/stream/:slug", async (req, res) => {
     const found = resolveTrainingVideoAsset(req.params.slug);
@@ -760,7 +815,7 @@ async function startServer() {
       return res.status(404).json({ error: "Training voiceover not found." });
     }
     try {
-      const mp3Path = await ensureExtractedMp3(`training-${slug}`, found.filePath);
+      const mp3Path = await ensureExtractedMp3(`training-1hr-${slug}`, found.filePath);
       return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
     } catch (err) {
       console.error("[Training Audio Extract Error]", err);
@@ -775,18 +830,127 @@ async function startServer() {
       return res.status(404).json({ error: "Training voiceover not found." });
     }
     try {
-      const mp3Path = await ensureExtractedMp3(`training-${slug}`, found.filePath);
+      const mp3Path = await ensureExtractedMp3(`training-1hr-${slug}`, found.filePath);
       return streamMediaWithRanges(
         req,
         res,
         mp3Path,
         "audio/mpeg",
-        `roseram-training-${slug}.mp3`
+        `roseram-training-${slug}-1hr.mp3`
       );
     } catch (err) {
       console.error("[Training Audio Download Error]", err);
       return res.status(500).json({ error: "Could not prepare training MP3." });
     }
+  });
+
+  // =========================================================================
+  // 1-HOUR DEEP-DIVE MASTER STUDIO & YOUTUBE EMBED ROUTES
+  // =========================================================================
+  app.get("/api/training/deep-dive/status", (_req, res) => {
+    return res.json(getDeepDiveStudioState());
+  });
+
+  app.post("/api/training/deep-dive/build/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    if (!PREBUILT_TRAINING_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Training lesson not found." });
+    }
+    const rawTheme = String(req.body?.themeId ?? "");
+    const themeId = ALLOWED_TRAINING_THEMES.has(rawTheme)
+      ? (rawTheme as
+          | "volcanic-ember"
+          | "editorial-ivory"
+          | "emerald-atelier"
+          | "blueprint-cobalt"
+          | "studio-sand"
+          | "midnight-plum"
+          | "arctic-slate"
+          | "graphite-gold")
+      : undefined;
+    try {
+      const job = await startOneHourDeepDiveBuild(slug, themeId);
+      return res.status(202).json({ job, state: getDeepDiveStudioState() });
+    } catch (err: unknown) {
+      return res.status(409).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Could not start 1-hour deep-dive build.",
+        state: getDeepDiveStudioState(),
+      });
+    }
+  });
+
+  app.get("/api/training/deep-dive/stream/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    if (!PREBUILT_TRAINING_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Training lesson not found." });
+    }
+    const filePath = getLocalDeepDiveFilePath(slug);
+    if (!filePath) {
+      return res.status(404).json({ error: "No local 1-hour master exists for this episode." });
+    }
+    return streamMediaWithRanges(req, res, filePath, "video/mp4");
+  });
+
+  app.get("/api/training/deep-dive/download/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    if (!PREBUILT_TRAINING_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Training lesson not found." });
+    }
+    const filePath = getLocalDeepDiveFilePath(slug);
+    if (!filePath) {
+      return res.status(404).json({ error: "No local 1-hour master exists for this episode." });
+    }
+    return streamMediaWithRanges(
+      req,
+      res,
+      filePath,
+      "video/mp4",
+      `roseram-training-${slug}-1hr-1080p.mp4`
+    );
+  });
+
+  app.delete("/api/training/deep-dive/local/:slug", (req, res) => {
+    const slug = req.params.slug;
+    if (slug !== "all" && !PREBUILT_TRAINING_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Training lesson not found." });
+    }
+    const result = clearLocalDeepDiveFile(slug === "all" ? undefined : slug);
+    return res.json({ ...result, state: getDeepDiveStudioState() });
+  });
+
+  app.post("/api/training/youtube/:slug", (req, res) => {
+    const slug = req.params.slug;
+    if (!PREBUILT_TRAINING_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Training lesson not found." });
+    }
+    const url = String(req.body?.url ?? "").trim();
+    const clearLocal = req.body?.clearLocalFile !== false;
+    const saved = saveYouTubeEmbed(slug, url);
+    if (!saved) {
+      return res.status(400).json({
+        error: "Enter a valid YouTube video URL (youtube.com/watch?v=… or youtu.be/…).",
+      });
+    }
+    const cleared = clearLocal
+      ? clearLocalDeepDiveFile(slug)
+      : { cleared: [], freedBytes: 0 };
+    return res.json({
+      embed: saved,
+      cleared,
+      state: getDeepDiveStudioState(),
+    });
+  });
+
+  app.delete("/api/training/youtube/:slug", (req, res) => {
+    const slug = req.params.slug;
+    if (!PREBUILT_TRAINING_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Training lesson not found." });
+    }
+    removeYouTubeEmbed(slug);
+    return res.json({ ok: true, state: getDeepDiveStudioState() });
   });
 
   app.post(
@@ -800,6 +964,7 @@ async function startServer() {
           episodeNumber = 1,
           chapterTitle = "Roseram Training",
           lessonTitle = "Build Something Useful",
+          themeId = "volcanic-ember",
           scenes = [],
           captions = [],
           durationSec = 90,
@@ -815,6 +980,17 @@ async function startServer() {
         }
 
         const safeDur = Math.max(5, Math.min(360, Number(durationSec) || 90));
+        const safeThemeId = ALLOWED_TRAINING_THEMES.has(String(themeId))
+          ? (String(themeId) as
+              | "volcanic-ember"
+              | "editorial-ivory"
+              | "emerald-atelier"
+              | "blueprint-cobalt"
+              | "studio-sand"
+              | "midnight-plum"
+              | "arctic-slate"
+              | "graphite-gold")
+          : "volcanic-ember";
         const safeSlug = String(slug)
           .toLowerCase()
           .replace(/[^a-z0-9-]+/g, "-")
@@ -841,6 +1017,7 @@ async function startServer() {
           episodeNumber: Number(episodeNumber) || 1,
           chapterTitle: String(chapterTitle).slice(0, 120),
           lessonTitle: String(lessonTitle).slice(0, 160),
+          themeId: safeThemeId,
           scenes,
           captions: Array.isArray(captions) ? captions : [],
           totalDurationSec: safeDur,
@@ -848,8 +1025,8 @@ async function startServer() {
           outputPath,
           width: 1920,
           height: 1080,
-          fps: 20,
-          crf: 24,
+          fps: 16,
+          crf: 26,
           showCaptions: Boolean(showCaptions),
           showHud: Boolean(showHud),
         });

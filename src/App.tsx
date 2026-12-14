@@ -1112,7 +1112,7 @@ export default function App() {
               className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export Training .MP4</span>
+              <span>Download 1-Hour .MP4</span>
             </button>
           ) : workspace === "video" ? (
             <button

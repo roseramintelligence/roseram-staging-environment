@@ -1,12 +1,54 @@
-import { createCanvas } from "@napi-rs/canvas";
+import { createCanvas, GlobalFonts } from "@napi-rs/canvas";
 import { spawn, execFileSync } from "child_process";
 import { existsSync } from "fs";
-import { ensureServerFontsRegistered } from "./serverCanvasRenderer";
 import {
   renderTrainingFrame,
-  TrainingScene,
-  TrainingCaption,
-} from "./trainingVideoRenderer";
+  type TrainingScene,
+  type TrainingCaption,
+  type TrainingVisualThemeId,
+} from "./trainingVideoRenderer.ts";
+
+let trainingFontsRegistered = false;
+
+function ensureTrainingFontsRegistered(): void {
+  if (trainingFontsRegistered) return;
+  trainingFontsRegistered = true;
+
+  const registerIfExists = (filePath: string, alias?: string) => {
+    if (existsSync(filePath)) {
+      try {
+        GlobalFonts.registerFromPath(filePath, alias);
+      } catch {
+        // Ignore font registration edge cases
+      }
+    }
+  };
+
+  for (const family of ["Plus Jakarta Sans", "DM Sans", "Inter"]) {
+    registerIfExists(
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      family
+    );
+    registerIfExists(
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+      family
+    );
+  }
+  registerIfExists("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "sans-serif");
+  registerIfExists(
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "sans-serif"
+  );
+
+  const jbDir = "/usr/share/fonts/truetype/jetbrains-mono";
+  for (const monoFamily of ["JetBrains Mono", "IBM Plex Mono"]) {
+    registerIfExists(`${jbDir}/JetBrainsMono-Regular.ttf`, monoFamily);
+    registerIfExists(`${jbDir}/JetBrainsMono-Medium.ttf`, monoFamily);
+    registerIfExists(`${jbDir}/JetBrainsMono-SemiBold.ttf`, monoFamily);
+    registerIfExists(`${jbDir}/JetBrainsMono-Bold.ttf`, monoFamily);
+    registerIfExists(`${jbDir}/JetBrainsMono-ExtraBold.ttf`, monoFamily);
+  }
+}
 
 function extractTrainingAudioEnvelope(
   audioPath: string,
@@ -67,6 +109,7 @@ export interface RenderTrainingMp4Options {
   episodeNumber: number;
   chapterTitle: string;
   lessonTitle: string;
+  themeId?: TrainingVisualThemeId;
   scenes: TrainingScene[];
   captions: TrainingCaption[];
   totalDurationSec: number;
@@ -84,11 +127,11 @@ export interface RenderTrainingMp4Options {
 export async function renderTrainingFluidMp4(
   opts: RenderTrainingMp4Options
 ): Promise<void> {
-  ensureServerFontsRegistered();
+  ensureTrainingFontsRegistered();
 
   const width = opts.width ?? 1920;
   const height = opts.height ?? 1080;
-  const fps = opts.fps ?? 20;
+  const fps = opts.fps ?? 16;
   const durationSec = Math.max(1, opts.totalDurationSec);
   const totalFrames = Math.max(1, Math.ceil(durationSec * fps));
 
@@ -124,11 +167,11 @@ export async function renderTrainingFluidMp4(
       "-c:a",
       "aac",
       "-b:a",
-      "128k",
+      "56k",
       "-ar",
-      "48000",
+      "44100",
       "-ac",
-      "2"
+      "1"
     );
   } else {
     ffmpegArgs.push(
@@ -137,7 +180,7 @@ export async function renderTrainingFluidMp4(
       "-t",
       durationSec.toFixed(3),
       "-i",
-      "anullsrc=channel_layout=stereo:sample_rate=48000",
+      "anullsrc=channel_layout=mono:sample_rate=44100",
       "-map",
       "0:v:0",
       "-map",
@@ -145,7 +188,7 @@ export async function renderTrainingFluidMp4(
       "-c:a",
       "aac",
       "-b:a",
-      "96k"
+      "48k"
     );
   }
 
@@ -159,7 +202,7 @@ export async function renderTrainingFluidMp4(
     "-level",
     "4.1",
     "-crf",
-    String(opts.crf ?? 21),
+    String(opts.crf ?? 26),
     "-threads",
     "1",
     "-pix_fmt",
@@ -211,6 +254,7 @@ export async function renderTrainingFluidMp4(
         episodeNumber: opts.episodeNumber,
         chapterTitle: opts.chapterTitle,
         lessonTitle: opts.lessonTitle,
+        themeId: opts.themeId,
         scenes: opts.scenes,
         captions: opts.captions,
         showCaptions: opts.showCaptions ?? true,

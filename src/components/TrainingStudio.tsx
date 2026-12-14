@@ -16,6 +16,11 @@ import {
   AlertTriangle,
   Sparkles,
   ExternalLink,
+  Palette,
+  Youtube,
+  Trash2,
+  Clock,
+  HardDrive,
 } from "lucide-react";
 import {
   ROSERAM_TRAINING_LESSONS,
@@ -28,6 +33,8 @@ import {
   renderTrainingFrame,
   buildTrainingCaptionsFromScript,
   scaleTrainingScenesToDuration,
+  TRAINING_VISUAL_THEMES,
+  TrainingVisualThemeId,
 } from "../lib/trainingVideoRenderer";
 import {
   base64ToUint8Array,
@@ -40,7 +47,40 @@ import {
   formatFileSize,
 } from "../lib/audioEngine";
 
-type StageMode = "master" | "live" | "audit";
+type StageMode = "deep-dive" | "master" | "live" | "audit";
+type ChapterFilter = "all" | TrainingChapterId;
+
+const THEME_LIST = Object.values(TRAINING_VISUAL_THEMES);
+const YT_STORAGE_KEY = "roseram-training-youtube-embeds-v1";
+
+interface YouTubeEmbedRecord {
+  videoId: string;
+  url: string;
+  updatedAt: string;
+}
+
+interface LocalDeepDiveFile {
+  slug: string;
+  filename: string;
+  sizeBytes: number;
+  durationSec: number;
+  createdAt: string;
+  downloadUrl: string;
+  streamUrl: string;
+}
+
+interface DeepDiveJobStatus {
+  slug: string;
+  episodeNumber: number;
+  lessonTitle: string;
+  status: "idle" | "scripting" | "synthesizing" | "rendering" | "done" | "error";
+  phaseLabel: string;
+  progressPct: number;
+  error?: string;
+  durationSec?: number;
+  sizeBytes?: number;
+  updatedAt: string;
+}
 
 interface CustomRenderState {
   audioUrl?: string;
@@ -53,7 +93,7 @@ interface CustomRenderState {
   renderedVideoSizeBytes?: number;
 }
 
-function splitScriptIntoTtsChunks(text: string, maxWords = 115): string[] {
+function splitScriptIntoTtsChunks(text: string, maxWords = 105): string[] {
   const paragraphs = text
     .split(/\n\s*\n/)
     .map((p) => p.trim())
@@ -116,37 +156,37 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       );
       if (found) return found;
     }
-    return (
-      ROSERAM_TRAINING_LESSONS.find((l) => l.prebuiltReady) ??
-      ROSERAM_TRAINING_LESSONS[0]
-    );
+    return ROSERAM_TRAINING_LESSONS[0];
   }, [initialLessonSlug]);
 
-  const [activeChapter, setActiveChapter] = useState<TrainingChapterId>(
-    initialLesson.chapter
-  );
+  // Default to "all" so all 24 lessons across all 4 chapters are visible right away
+  const [chapterFilter, setChapterFilter] = useState<ChapterFilter>("all");
   const [selectedLessonId, setSelectedLessonId] = useState<string>(
     initialLesson.id
   );
   const [searchQuery, setSearchQuery] = useState("");
-  const [stageMode, setStageMode] = useState<StageMode>(
-    initialLesson.prebuiltReady ? "master" : "live"
-  );
+  const [stageMode, setStageMode] = useState<StageMode>("deep-dive");
 
-  // Per-lesson editable script & custom synthesized/rendered outputs
+  // Per-lesson editable script, visual theme override & custom synthesized/rendered outputs
   const [scriptsByLesson, setScriptsByLesson] = useState<Record<string, string>>(
     () =>
       Object.fromEntries(
         ROSERAM_TRAINING_LESSONS.map((l) => [l.id, l.upgradedScript])
       )
   );
+  const [themeByLesson, setThemeByLesson] = useState<
+    Record<string, TrainingVisualThemeId>
+  >(() =>
+    Object.fromEntries(ROSERAM_TRAINING_LESSONS.map((l) => [l.id, l.themeId]))
+  );
   const [customByLesson, setCustomByLesson] = useState<
     Record<string, CustomRenderState>
   >({});
 
   // Voice & Canvas controls
-  const [selectedVoice, setSelectedVoice] =
-    useState<VoicePreset["id"]>("Charon");
+  const [selectedVoice, setSelectedVoice] = useState<VoicePreset["id"]>(
+    initialLesson.voiceId
+  );
   const [showCaptions, setShowCaptions] = useState(true);
   const [showHud, setShowHud] = useState(true);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -167,10 +207,83 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
   const [downloadingMp3Pct, setDownloadingMp3Pct] = useState<number | null>(
     null
   );
+  const [downloading1HrPct, setDownloading1HrPct] = useState<number | null>(
+    null
+  );
   const [notice, setNotice] = useState<{
     type: "info" | "success" | "error";
     text: string;
   } | null>(null);
+
+  // 1-Hour Deep-Dive Studio & YouTube Embed state
+  const [localDeepDives, setLocalDeepDives] = useState<LocalDeepDiveFile[]>([]);
+  const [youtubeEmbeds, setYoutubeEmbeds] = useState<
+    Record<string, YouTubeEmbedRecord>
+  >(() => {
+    if (typeof window === "undefined") return {};
+    try {
+      const raw = window.localStorage.getItem(YT_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [deepDiveJob, setDeepDiveJob] = useState<DeepDiveJobStatus | null>(null);
+  const [youtubeUrlInput, setYoutubeUrlInput] = useState("");
+  const [isSavingYoutube, setIsSavingYoutube] = useState(false);
+  const [isClearingLocal, setIsClearingLocal] = useState(false);
+
+  const initialAutoSwitchedRef = useRef(false);
+
+  const syncDeepDiveStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/training/deep-dive/status");
+      if (!res.ok) return;
+      const data = await res.json();
+      const files: LocalDeepDiveFile[] = Array.isArray(data.localFiles)
+        ? data.localFiles
+        : [];
+      setLocalDeepDives(files);
+
+      let mergedEmbeds: Record<string, YouTubeEmbedRecord> = {};
+      if (data.youtubeEmbeds && typeof data.youtubeEmbeds === "object") {
+        setYoutubeEmbeds((prev) => {
+          mergedEmbeds = { ...prev, ...data.youtubeEmbeds };
+          try {
+            window.localStorage.setItem(YT_STORAGE_KEY, JSON.stringify(mergedEmbeds));
+          } catch {}
+          return mergedEmbeds;
+        });
+      }
+      setDeepDiveJob(data.activeJob ?? null);
+
+      if (!initialAutoSwitchedRef.current) {
+        initialAutoSwitchedRef.current = true;
+        const hasLocal = files.some((f) => f.slug === initialLesson.id);
+        const hasYt = Boolean(data.youtubeEmbeds?.[initialLesson.id]);
+        if (hasLocal || hasYt) {
+          setStageMode("deep-dive");
+        }
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  }, [initialLesson.id]);
+
+  useEffect(() => {
+    syncDeepDiveStatus();
+  }, [syncDeepDiveStatus]);
+
+  useEffect(() => {
+    const isRunning =
+      deepDiveJob &&
+      (deepDiveJob.status === "scripting" ||
+        deepDiveJob.status === "synthesizing" ||
+        deepDiveJob.status === "rendering");
+    if (!isRunning) return;
+    const id = window.setInterval(syncDeepDiveStatus, 2500);
+    return () => window.clearInterval(id);
+  }, [deepDiveJob, syncDeepDiveStatus]);
 
   const activeLesson: TrainingLesson = useMemo(
     () =>
@@ -178,6 +291,170 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       ROSERAM_TRAINING_LESSONS[0],
     [selectedLessonId]
   );
+
+  const activeLocalDeepDive = useMemo(
+    () => localDeepDives.find((f) => f.slug === activeLesson.id) ?? null,
+    [localDeepDives, activeLesson.id]
+  );
+  const totalLocalDeepDiveBytes = useMemo(
+    () => localDeepDives.reduce((sum, f) => sum + f.sizeBytes, 0),
+    [localDeepDives]
+  );
+  const activeYoutubeEmbed = youtubeEmbeds[activeLesson.id] ?? null;
+
+  useEffect(() => {
+    setYoutubeUrlInput(activeYoutubeEmbed?.url ?? "");
+  }, [activeLesson.id, activeYoutubeEmbed?.url]);
+
+  const handleStartOneHourBuild = async () => {
+    setNotice(null);
+    try {
+      const res = await fetch(
+        `/api/training/deep-dive/build/${encodeURIComponent(activeLesson.id)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ themeId: activeThemeId }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        if (data?.state?.localFiles) setLocalDeepDives(data.state.localFiles);
+        throw new Error(data?.error || `Build request failed (${res.status})`);
+      }
+      if (data.job) setDeepDiveJob(data.job);
+      setStageMode("deep-dive");
+      setNotice({
+        type: "info",
+        text: `Started 1-hour masterclass production for Episode ${String(activeLesson.number).padStart(2, "0")}. Stay on this page to monitor progress and download when ready.`,
+      });
+    } catch (err: unknown) {
+      setNotice({
+        type: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Could not start 1-hour deep-dive build.",
+      });
+    }
+  };
+
+  const handleDownloadOneHourMp4 = async () => {
+    if (!activeLocalDeepDive) return;
+    setDownloading1HrPct(1);
+    setNotice(null);
+    try {
+      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1hr-1080p.mp4`;
+      await downloadAuthenticatedFile(
+        activeLocalDeepDive.downloadUrl,
+        filename,
+        "video/mp4",
+        (pct) => setDownloading1HrPct(pct)
+      );
+      setNotice({
+        type: "success",
+        text: `Downloaded 1-Hour Master (${filename}). Upload it to YouTube, then paste the YouTube URL below to embed & clear the local file.`,
+      });
+    } catch (err: unknown) {
+      setNotice({
+        type: "error",
+        text:
+          err instanceof Error ? err.message : "1-hour master download failed.",
+      });
+    } finally {
+      setDownloading1HrPct(null);
+    }
+  };
+
+  const handleSaveYoutubeAndClear = async (clearLocalFile: boolean) => {
+    const trimmed = youtubeUrlInput.trim();
+    if (!trimmed) {
+      setNotice({
+        type: "error",
+        text: "Paste a YouTube video URL (youtube.com/watch?v=… or youtu.be/…) first.",
+      });
+      return;
+    }
+    setIsSavingYoutube(true);
+    setNotice(null);
+    try {
+      const res = await fetch(
+        `/api/training/youtube/${encodeURIComponent(activeLesson.id)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: trimmed, clearLocalFile }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || "Could not save YouTube embed.");
+      }
+      if (data.state) {
+        setLocalDeepDives(data.state.localFiles ?? []);
+        setYoutubeEmbeds((prev) => {
+          const next = { ...prev, ...(data.state.youtubeEmbeds ?? {}) };
+          try {
+            window.localStorage.setItem(YT_STORAGE_KEY, JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+        setDeepDiveJob(data.state.activeJob ?? null);
+      }
+      setStageMode("deep-dive");
+      const freedMb =
+        data?.cleared?.freedBytes > 0
+          ? ` and cleared ${(data.cleared.freedBytes / (1024 * 1024)).toFixed(1)} MB local file`
+          : "";
+      setNotice({
+        type: "success",
+        text: `Embedded YouTube 1-hour video for Episode ${String(activeLesson.number).padStart(2, "0")}${freedMb}. Ready to produce the next episode.`,
+      });
+    } catch (err: unknown) {
+      setNotice({
+        type: "error",
+        text:
+          err instanceof Error ? err.message : "Failed to save YouTube embed.",
+      });
+    } finally {
+      setIsSavingYoutube(false);
+    }
+  };
+
+  const handleClearLocalDeepDive = async (slugToClear: string) => {
+    setIsClearingLocal(true);
+    setNotice(null);
+    try {
+      const res = await fetch(
+        `/api/training/deep-dive/local/${encodeURIComponent(slugToClear)}`,
+        { method: "DELETE" }
+      );
+      const data = await res.json();
+      if (data.state) {
+        setLocalDeepDives(data.state.localFiles ?? []);
+        setDeepDiveJob(data.state.activeJob ?? null);
+      }
+      const freedMb =
+        data?.freedBytes > 0
+          ? `${(data.freedBytes / (1024 * 1024)).toFixed(1)} MB`
+          : "local cache";
+      setNotice({
+        type: "success",
+        text: `Cleared ${freedMb} from local 1-hour storage. You can now build the next 1-hour episode.`,
+      });
+    } catch {
+      setNotice({
+        type: "error",
+        text: "Could not clear local 1-hour file.",
+      });
+    } finally {
+      setIsClearingLocal(false);
+    }
+  };
+
+  const activeThemeId: TrainingVisualThemeId =
+    themeByLesson[activeLesson.id] ?? activeLesson.themeId;
+  const activeTheme = TRAINING_VISUAL_THEMES[activeThemeId];
 
   const customState = customByLesson[activeLesson.id];
   const activeScript =
@@ -199,7 +476,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       return activeLesson.prebuiltDurationSec;
     }
     const lastEnd =
-      activeLesson.scenes[activeLesson.scenes.length - 1]?.endSec ?? 95;
+      activeLesson.scenes[activeLesson.scenes.length - 1]?.endSec ?? 80;
     return lastEnd;
   }, [activeLesson, customState]);
 
@@ -213,25 +490,33 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     [activeScript, effectiveDurationSec]
   );
 
-  // Filtered lessons list
-  const visibleLessons = useMemo(() => {
+  // Filtered lessons grouped cleanly by chapter when viewing All (24)
+  const visibleGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      return ROSERAM_TRAINING_LESSONS.filter(
-        (l) =>
+    const matches = ROSERAM_TRAINING_LESSONS.filter((l) => {
+      if (q) {
+        return (
           l.title.toLowerCase().includes(q) ||
           l.summary.toLowerCase().includes(q) ||
           l.id.toLowerCase().includes(q) ||
-          l.chapterTitle.toLowerCase().includes(q)
-      );
-    }
-    return ROSERAM_TRAINING_LESSONS.filter((l) => l.chapter === activeChapter);
-  }, [activeChapter, searchQuery]);
+          l.chapterTitle.toLowerCase().includes(q) ||
+          l.themeLabel.toLowerCase().includes(q)
+        );
+      }
+      if (chapterFilter === "all") return true;
+      return l.chapter === chapterFilter;
+    });
+
+    return TRAINING_CHAPTERS.map((ch) => ({
+      chapter: ch,
+      lessons: matches.filter((l) => l.chapter === ch.id),
+    })).filter((g) => g.lessons.length > 0);
+  }, [chapterFilter, searchQuery]);
 
   // Select a lesson cleanly
   const handleSelectLesson = (lesson: TrainingLesson) => {
     setSelectedLessonId(lesson.id);
-    setActiveChapter(lesson.chapter);
+    setSelectedVoice(lesson.voiceId);
     setLivePlaying(false);
     setLiveTimeSec(0);
     if (liveAudioRef.current) {
@@ -239,7 +524,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       liveAudioRef.current.currentTime = 0;
     }
     const hasCustomVid = Boolean(customByLesson[lesson.id]?.renderedVideoUrl);
-    setStageMode(lesson.prebuiltReady || hasCustomVid ? "master" : "live");
+    setStageMode(hasCustomVid ? "master" : "deep-dive");
     setNotice(null);
     if (typeof window !== "undefined") {
       const nextUrl = `/training?episode=${encodeURIComponent(lesson.id)}`;
@@ -293,7 +578,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
 
       const audioLevel = livePlaying
         ? 0.35 + Math.abs(Math.sin(t * 7.5)) * 0.45
-        : 0.14;
+        : 0.16;
 
       renderTrainingFrame(ctx, {
         width: 1920,
@@ -303,6 +588,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
         episodeNumber: activeLesson.number,
         chapterTitle: activeLesson.chapterTitle,
         lessonTitle: activeLesson.title,
+        themeId: activeThemeId,
         scenes: activeScenes,
         captions: activeCaptions,
         showCaptions,
@@ -323,6 +609,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     liveTimeSec,
     effectiveDurationSec,
     activeLesson,
+    activeThemeId,
     activeScenes,
     activeCaptions,
     showCaptions,
@@ -362,7 +649,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     setIsSynthesizing(true);
     setNotice(null);
     try {
-      const chunks = splitScriptIntoTtsChunks(activeScript, 110);
+      const chunks = splitScriptIntoTtsChunks(activeScript, 105);
       const pcmItems: Array<{
         segmentId: string;
         chapter: string;
@@ -423,7 +710,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       setLiveTimeSec(0);
       setNotice({
         type: "success",
-        text: `Studio voiceover ready (${selectedVoice} · ${formatTimecode(stitched.durationSec)}). Click Play to preview or Render 1080p Fluid .MP4.`,
+        text: `Studio voiceover ready (${selectedVoice} · ${formatTimecode(stitched.durationSec)}). Click Play to preview or Re-Render 1080p .MP4.`,
       });
       return nextState;
     } catch (err: unknown) {
@@ -441,18 +728,17 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     }
   };
 
-  // Render full native 1920x1080 20fps fluid-motion MP4 on the server
+  // Render full native 1920x1080 fluid-motion MP4 on the server with chosen theme
   const handleRenderFluidMp4 = useCallback(async () => {
     if (isRenderingMp4) return;
     setIsRenderingMp4(true);
     setNotice({
       type: "info",
-      text: `Rendering native 1920×1080 Full HD fluid motion video for Episode ${String(activeLesson.number).padStart(2, "0")}…`,
+      text: `Rendering native 1920×1080 Full HD (${activeTheme.label}) for Episode ${String(activeLesson.number).padStart(2, "0")}…`,
     });
 
     try {
       let localCustom = customByLesson[activeLesson.id];
-      // If lesson has no prebuilt audio and no custom audio yet, synthesize voice first!
       if (!activeLesson.prebuiltReady && !localCustom?.audioBase64) {
         const synth = await handleSynthesizeLessonVoice();
         if (!synth) {
@@ -480,6 +766,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
           episodeNumber: activeLesson.number,
           chapterTitle: activeLesson.chapterTitle,
           lessonTitle: activeLesson.title,
+          themeId: activeThemeId,
           scenes: scaledScenes,
           captions,
           durationSec: targetDur,
@@ -523,7 +810,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       triggerBlobDownload(mp4Blob, filename);
       setNotice({
         type: "success",
-        text: `Rendered ${filename} (${formatFileSize(mp4Blob.size)} · 1920×1080 Full HD · 20 fps Fluid Motion).`,
+        text: `Rendered ${filename} (${formatFileSize(mp4Blob.size)} · 1920×1080 · ${activeTheme.label}).`,
       });
     } catch (err: unknown) {
       setNotice({
@@ -540,6 +827,8 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
   }, [
     isRenderingMp4,
     activeLesson,
+    activeThemeId,
+    activeTheme.label,
     customByLesson,
     activeScript,
     effectiveDurationSec,
@@ -567,16 +856,16 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     setDownloadingMp4Pct(1);
     setNotice(null);
     try {
-      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1080p.mp4`;
+      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1hr-1080p.mp4`;
       await downloadAuthenticatedFile(
-        activeLesson.prebuiltDownloadUrl,
+        activeLocalDeepDive?.downloadUrl || activeLesson.prebuiltDownloadUrl,
         filename,
         "video/mp4",
         (pct) => setDownloadingMp4Pct(pct)
       );
       setNotice({
         type: "success",
-        text: `Downloaded ${filename} (1920×1080 Full HD Fluid Motion).`,
+        text: `Downloaded ${filename} (1920×1080 Full HD · ${formatTimecode(activeLocalDeepDive?.durationSec ?? activeLesson.prebuiltDurationSec ?? 3600)} · ${activeTheme.label}).`,
       });
     } catch (err: unknown) {
       setNotice({
@@ -587,16 +876,21 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     } finally {
       setDownloadingMp4Pct(null);
     }
-  }, [activeLesson, customState, handleRenderFluidMp4]);
+  }, [activeLesson, activeLocalDeepDive, activeTheme.label, customState, handleRenderFluidMp4]);
 
   // Listen for top-bar primary CTA export click
   const lastExportSignalRef = useRef(exportSignal);
   useEffect(() => {
     if (exportSignal !== lastExportSignalRef.current) {
       lastExportSignalRef.current = exportSignal;
-      handleDownloadMp4();
+      if (activeLocalDeepDive) {
+        void handleDownloadOneHourMp4();
+      } else {
+        void handleDownloadMp4();
+      }
     }
-  }, [exportSignal, handleDownloadMp4]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exportSignal, activeLocalDeepDive, handleDownloadMp4]);
 
   const handleDownloadMp3 = async () => {
     if (customState?.audioUrl) {
@@ -610,14 +904,19 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     }
     if (!activeLesson.prebuiltAudioDownloadUrl) return;
     setDownloadingMp3Pct(1);
+    setNotice(null);
     try {
-      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}.mp3`;
+      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1hr.mp3`;
       await downloadAuthenticatedFile(
         activeLesson.prebuiltAudioDownloadUrl,
         filename,
         "audio/mpeg",
         (pct) => setDownloadingMp3Pct(pct)
       );
+      setNotice({
+        type: "success",
+        text: `Downloaded ${filename} (synchronized ${formatTimecode(activeLocalDeepDive?.durationSec ?? activeLesson.prebuiltDurationSec ?? 3600)} studio voiceover).`,
+      });
     } catch (err: unknown) {
       setNotice({
         type: "error",
@@ -637,12 +936,21 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     } catch {}
   };
 
-  const prebuiltCount = useMemo(
+  const oneHourCount = useMemo(
     () =>
       ROSERAM_TRAINING_LESSONS.filter(
-        (l) => l.prebuiltReady || Boolean(customByLesson[l.id]?.renderedVideoUrl)
+        (l) =>
+          Boolean(youtubeEmbeds[l.id]) ||
+          localDeepDives.some((f) => f.slug === l.id)
       ).length,
-    [customByLesson]
+    [youtubeEmbeds, localDeepDives]
+  );
+
+  const youtubeCount = useMemo(
+    () =>
+      ROSERAM_TRAINING_LESSONS.filter((l) => Boolean(youtubeEmbeds[l.id]))
+        .length,
+    [youtubeEmbeds]
   );
 
   return (
@@ -654,20 +962,20 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
         className="hidden"
       />
 
-      {/* Left Sidebar: Complete 24-Episode Audited Curriculum Browser */}
-      <aside className="w-full lg:w-[320px] xl:w-[340px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-[#F8F9FB] flex flex-col">
+      {/* Left Sidebar: All 24 Rebuilt Roseram Training Videos Visible Immediately */}
+      <aside className="w-full lg:w-[340px] xl:w-[360px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-[#F8F9FB] flex flex-col">
         <div className="p-4 border-b border-slate-200 bg-white">
           <div className="flex items-baseline justify-between gap-2">
             <h2 className="text-sm font-bold tracking-tight text-slate-900">
               Build Something Useful
             </h2>
-            <span className="text-xs font-mono text-slate-500 tabular-nums">
-              {prebuiltCount}/24 HD Ready
+            <span className="text-xs font-mono text-emerald-700 font-semibold tabular-nums">
+              {oneHourCount}/24 1-HR · {youtubeCount} YT
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-500 leading-relaxed">
-            Audited from roseram.com/training/videos · Upgraded from 720p robotic
-            TTS to 1080p fluid motion & studio narration.
+            All 24 lessons in 1080p HD with 60+ minute deep-dive masters ready
+            to play, download, or embed on YouTube.
           </p>
 
           {/* Search across all 24 lessons */}
@@ -677,39 +985,39 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter 24 training lessons…"
+              placeholder="Search all 24 training videos…"
               className="w-full pl-8 pr-3 py-1.5 text-xs bg-[#F8F9FB] border border-slate-200 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
             />
           </div>
 
-          {/* 4 Partitioned Chapters */}
+          {/* All (24) + 4 Chapter Filters */}
           {!searchQuery.trim() && (
-            <div className="mt-3 grid grid-cols-2 gap-1.5">
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setChapterFilter("all")}
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer border ${
+                  chapterFilter === "all"
+                    ? "bg-slate-900 text-white border-slate-900"
+                    : "bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900"
+                }`}
+              >
+                All (24)
+              </button>
               {TRAINING_CHAPTERS.map((ch) => {
-                const isAct = activeChapter === ch.id;
+                const isAct = chapterFilter === ch.id;
                 return (
                   <button
                     key={ch.id}
                     type="button"
-                    onClick={() => setActiveChapter(ch.id)}
-                    className={`px-2.5 py-1.5 rounded-md text-left transition-colors cursor-pointer border ${
+                    onClick={() => setChapterFilter(ch.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer border ${
                       isAct
                         ? "bg-slate-900 text-white border-slate-900"
                         : "bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900"
                     }`}
                   >
-                    <div className="text-[10px] font-mono opacity-75">
-                      CH {ch.index}
-                    </div>
-                    <div className="text-xs font-semibold truncate">
-                      {ch.id === "direction"
-                        ? "Direction"
-                        : ch.id === "build"
-                          ? "Build Parts"
-                          : ch.id === "business"
-                            ? "Business"
-                            : "Growth"}
-                    </div>
+                    CH {ch.index}
                   </button>
                 );
               })}
@@ -717,73 +1025,126 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
           )}
         </div>
 
-        {/* Lesson Rows */}
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-200/80 max-h-[360px] lg:max-h-[calc(100vh-230px)]">
-          {visibleLessons.map((lesson) => {
-            const isSelected = lesson.id === activeLesson.id;
-            const isHdReady =
-              lesson.prebuiltReady ||
-              Boolean(customByLesson[lesson.id]?.renderedVideoUrl);
-            return (
-              <button
-                key={lesson.id}
-                type="button"
-                onClick={() => handleSelectLesson(lesson)}
-                className={`w-full text-left px-4 py-3 transition-colors cursor-pointer flex items-start gap-3 ${
-                  isSelected
-                    ? "bg-white border-l-2 border-l-[#C2410C]"
-                    : "hover:bg-white/80 border-l-2 border-l-transparent"
-                }`}
-              >
-                <span
-                  className={`font-mono text-xs font-semibold tabular-nums mt-0.5 shrink-0 ${
-                    isSelected ? "text-[#C2410C]" : "text-slate-400"
-                  }`}
-                >
-                  {String(lesson.number).padStart(2, "0")}
+        {/* Grouped 24-Video Curriculum List */}
+        <div className="flex-1 overflow-y-auto max-h-[380px] lg:max-h-[calc(100vh-225px)]">
+          {visibleGroups.map(({ chapter, lessons }) => (
+            <div key={chapter.id}>
+              <div className="sticky top-0 z-10 px-4 py-2 bg-[#EEF1F5] border-y border-slate-200/90 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono font-semibold text-slate-600 uppercase tracking-wide truncate">
+                  CH {chapter.index} · {chapter.title}
                 </span>
-                <div className="min-w-0 flex-1">
-                  <div
-                    className={`text-[13px] leading-snug ${
-                      isSelected
-                        ? "font-semibold text-slate-900"
-                        : "font-medium text-slate-700"
-                    }`}
-                  >
-                    {lesson.title}
-                  </div>
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
-                    <span
-                      className={
-                        isHdReady
-                          ? "text-[#15803D] font-semibold inline-flex items-center gap-1"
-                          : "text-slate-400"
-                      }
+                <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0">
+                  {lessons.length} videos
+                </span>
+              </div>
+
+              <div className="divide-y divide-slate-200/80">
+                {lessons.map((lesson) => {
+                  const isSelected = lesson.id === activeLesson.id;
+                  const lessonTheme =
+                    TRAINING_VISUAL_THEMES[
+                      themeByLesson[lesson.id] ?? lesson.themeId
+                    ];
+                  const isHdReady =
+                    lesson.prebuiltReady ||
+                    Boolean(customByLesson[lesson.id]?.renderedVideoUrl);
+
+                  return (
+                    <button
+                      key={lesson.id}
+                      type="button"
+                      onClick={() => handleSelectLesson(lesson)}
+                      className={`w-full text-left px-4 py-3 transition-colors cursor-pointer flex items-start gap-3 ${
+                        isSelected
+                          ? "bg-white border-l-2 border-l-[#C2410C]"
+                          : "hover:bg-white/80 border-l-2 border-l-transparent"
+                      }`}
                     >
-                      {isHdReady ? (
-                        <>
-                          <CheckCircle2 className="w-3 h-3" />
-                          <span>1080p HD Ready</span>
-                        </>
-                      ) : (
-                        <span>On-Demand Render</span>
-                      )}
-                    </span>
-                    <span className="text-slate-400">
-                      {formatTimecode(
-                        customByLesson[lesson.id]?.audioDurationSec ??
-                          lesson.prebuiltDurationSec ??
-                          100
-                      )}
-                    </span>
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-          {visibleLessons.length === 0 && (
+                      <span
+                        className={`font-mono text-xs font-semibold tabular-nums mt-0.5 shrink-0 ${
+                          isSelected ? "text-[#C2410C]" : "text-slate-400"
+                        }`}
+                      >
+                        {String(lesson.number).padStart(2, "0")}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-[13px] leading-snug ${
+                            isSelected
+                              ? "font-semibold text-slate-900"
+                              : "font-medium text-slate-700"
+                          }`}
+                        >
+                          {lesson.title}
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                          <span className="inline-flex items-center gap-1.5 text-slate-500 truncate">
+                            <span
+                              className="w-2.5 h-2.5 rounded-xs shrink-0 border border-slate-300"
+                              style={{ backgroundColor: lessonTheme.accent }}
+                              title={lessonTheme.label}
+                            />
+                            <span className="truncate">{lessonTheme.label}</span>
+                            <span className="text-slate-300">·</span>
+                            <span>{lesson.voiceId}</span>
+                          </span>
+                          <span className="text-slate-400 shrink-0 inline-flex items-center gap-1.5">
+                            {(() => {
+                              const local1Hr = localDeepDives.find(
+                                (f) => f.slug === lesson.id
+                              );
+                              if (youtubeEmbeds[lesson.id]) {
+                                return (
+                                  <>
+                                    <span className="text-[10px] font-mono font-bold text-red-600">
+                                      YT
+                                    </span>
+                                    <span className="text-slate-700 font-semibold">
+                                      1HR+
+                                    </span>
+                                  </>
+                                );
+                              }
+                              if (local1Hr) {
+                                return (
+                                  <>
+                                    <span className="text-[10px] font-mono font-bold text-[#C2410C]">
+                                      1HR
+                                    </span>
+                                    <span className="text-slate-800 font-semibold">
+                                      {formatTimecode(local1Hr.durationSec)}
+                                    </span>
+                                  </>
+                                );
+                              }
+                              return (
+                                <>
+                                  {isHdReady ? (
+                                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                  ) : null}
+                                  <span>
+                                    {formatTimecode(
+                                      customByLesson[lesson.id]?.audioDurationSec ??
+                                        lesson.prebuiltDurationSec ??
+                                        75
+                                    )}
+                                  </span>
+                                </>
+                              );
+                            })()}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+
+          {visibleGroups.length === 0 && (
             <div className="p-6 text-center text-xs text-slate-500">
-              No lessons match "{searchQuery}".
+              No training videos match "{searchQuery}".
             </div>
           )}
         </div>
@@ -796,33 +1157,52 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
           <div className="min-w-0">
             <div className="text-xs font-mono text-slate-500 uppercase tracking-wide">
               Roseram Training · Episode {String(activeLesson.number).padStart(2, "0")}{" "}
-              · {activeLesson.chapterTitle}
+              of 24 · {activeLesson.chapterTitle}
             </div>
             <h1 className="mt-1 text-2xl sm:text-[26px] font-bold tracking-tight text-slate-900 text-balance">
               {activeLesson.title}
             </h1>
             <p className="mt-1 text-sm text-slate-600">{activeLesson.summary}</p>
-            <div className="mt-2 text-xs font-mono text-slate-500 tabular-nums">
-              1920×1080 Full HD · 20 fps Fluid Motion · 48 kHz Stereo Studio Voice ·{" "}
-              {customState?.voiceUsed ??
-                activeLesson.prebuiltVoice ??
-                `${selectedVoice} (Ready to Synthesize)`}
+            <div className="mt-2 text-xs font-mono text-slate-500 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span>
+                {activeYoutubeEmbed
+                  ? "1920×1080 Full HD · 1-Hour+ YouTube Master"
+                  : `1920×1080 Full HD · ${formatTimecode(activeLocalDeepDive?.durationSec ?? activeLesson.prebuiltDurationSec ?? 3600)} Deep-Dive Master`}
+              </span>
+              <span>·</span>
+              <span className="inline-flex items-center gap-1.5 text-slate-800 font-semibold">
+                <span
+                  className="w-2.5 h-2.5 rounded-xs border border-slate-300 inline-block"
+                  style={{ backgroundColor: activeTheme.accent }}
+                />
+                {activeTheme.label} ({activeTheme.isLight ? "Light Studio" : "Dark Studio"})
+              </span>
+              <span>·</span>
+              <span>
+                {customState?.voiceUsed ?? activeLesson.prebuiltVoice ?? selectedVoice}
+              </span>
             </div>
           </div>
 
           {/* Stage Mode Switcher */}
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg shrink-0 self-start xl:self-end">
+          <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg shrink-0 self-start xl:self-end">
             <button
               type="button"
-              onClick={() => setStageMode("master")}
-              disabled={!hasMasterVideo}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
-                stageMode === "master"
+              onClick={() => setStageMode("deep-dive")}
+              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+                stageMode === "deep-dive"
                   ? "bg-white text-slate-900 shadow-xs"
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              1080p Studio Master
+              <Clock className="w-3.5 h-3.5 text-[#C2410C]" />
+              <span>
+                {activeYoutubeEmbed
+                  ? "1-Hour (YouTube)"
+                  : activeLocalDeepDive
+                    ? "1-Hour Master Ready"
+                    : "1-Hour Deep Dive"}
+              </span>
             </button>
             <button
               type="button"
@@ -833,7 +1213,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              Live Motion Canvas
+              Live Canvas
             </button>
             <button
               type="button"
@@ -844,7 +1224,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              Before / After Audit
+              Audit
             </button>
           </div>
         </div>
@@ -873,7 +1253,165 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
 
         {/* Primary 16:9 Stage Area */}
         <div className="px-5 sm:px-7 py-5">
-          {stageMode === "master" && hasMasterVideo ? (
+          {stageMode === "deep-dive" ? (
+            <div className="rounded-xl overflow-hidden border border-slate-200 bg-[#070B12]">
+              {activeYoutubeEmbed ? (
+                <>
+                  <iframe
+                    key={activeYoutubeEmbed.videoId}
+                    src={`https://www.youtube.com/embed/${activeYoutubeEmbed.videoId}?rel=0`}
+                    title={`Episode ${activeLesson.number}: ${activeLesson.title} — 1-Hour Deep Dive`}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    allowFullScreen
+                    className="w-full aspect-video block border-0 bg-black"
+                  />
+                  <div className="px-4 py-3 bg-[#0B111C] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
+                    <div className="font-mono flex items-center gap-2">
+                      <Youtube className="w-4 h-4 text-red-500 shrink-0" />
+                      <span>
+                        YouTube 1-Hour Deep-Dive Embedded · Local Disk Cleared
+                      </span>
+                    </div>
+                    <a
+                      href={activeYoutubeEmbed.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-white underline underline-offset-4"
+                    >
+                      <span>Open on YouTube</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                </>
+              ) : activeLocalDeepDive ? (
+                <>
+                  <video
+                    key={activeLocalDeepDive.streamUrl}
+                    src={activeLocalDeepDive.streamUrl}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className="w-full aspect-video bg-[#070B12] block"
+                  />
+                  <div className="px-4 py-3 bg-[#0B111C] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
+                    <div className="font-mono tabular-nums">
+                      1-Hour Full HD Master · 1920×1080 ·{" "}
+                      {formatTimecode(activeLocalDeepDive.durationSec)} ·{" "}
+                      {formatFileSize(activeLocalDeepDive.sizeBytes)}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleDownloadOneHourMp4}
+                        disabled={downloading1HrPct !== null}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#C2410C] hover:bg-[#9A3412] text-white font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {downloading1HrPct !== null ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span className="tabular-nums">
+                              Downloading {downloading1HrPct}%
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download 1-Hour Master (.MP4)</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadMp3}
+                        disabled={downloadingMp3Pct !== null}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-100 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {downloadingMp3Pct !== null ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span className="tabular-nums">
+                              MP3 {downloadingMp3Pct}%
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3.5 h-3.5" />
+                            <span>Voiceover .MP3</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleClearLocalDeepDive(activeLesson.id)}
+                        disabled={isClearingLocal}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Clear Local File</span>
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="aspect-video w-full flex flex-col items-center justify-center p-8 text-center bg-gradient-to-br from-[#0B111C] via-[#111827] to-[#070B12] text-slate-100">
+                  <div className="text-xs font-mono uppercase tracking-widest text-[#F97316]">
+                    Roseram 1-Hour Studio Pipeline
+                  </div>
+                  <h3 className="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-white max-w-xl text-balance">
+                    Episode {String(activeLesson.number).padStart(2, "0")}:{" "}
+                    {activeLesson.title} (60+ Min Deep Dive)
+                  </h3>
+                  <p className="mt-2.5 text-sm text-slate-400 max-w-lg leading-relaxed">
+                    Generates a full 8-module 60+ minute masterclass script,
+                    records human studio narration ({activeLesson.voiceId}), and
+                    renders a downloadable 1920×1080 Full HD .MP4 ready for
+                    YouTube.
+                  </p>
+
+                  {deepDiveJob &&
+                  deepDiveJob.slug === activeLesson.id &&
+                  (deepDiveJob.status === "scripting" ||
+                    deepDiveJob.status === "synthesizing" ||
+                    deepDiveJob.status === "rendering") ? (
+                    <div className="mt-6 w-full max-w-md space-y-2.5">
+                      <div className="flex items-center justify-between text-xs font-mono text-slate-300">
+                        <span className="truncate pr-3">
+                          {deepDiveJob.phaseLabel}
+                        </span>
+                        <span className="tabular-nums text-[#F97316] font-bold">
+                          {deepDiveJob.progressPct}%
+                        </span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-[#EA580C] transition-all duration-500"
+                          style={{ width: `${deepDiveJob.progressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                      <button
+                        type="button"
+                        onClick={handleStartOneHourBuild}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white text-sm font-semibold transition-colors cursor-pointer"
+                      >
+                        <Film className="w-4 h-4" />
+                        <span>Rebuild 1-Hour 1080p Master (60+ Min)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStageMode("live")}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition-colors cursor-pointer"
+                      >
+                        <span>Open Live Canvas</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : stageMode === "master" && hasMasterVideo ? (
             <div className="rounded-xl overflow-hidden border border-slate-200 bg-[#070B12]">
               <video
                 key={activeMasterVideoUrl}
@@ -886,7 +1424,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
               <div className="px-4 py-3 bg-[#0B111C] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
                 <div className="font-mono tabular-nums">
                   {customState?.renderedVideoFilename
-                    ? `Fresh Custom Render · ${formatFileSize(customState.renderedVideoSizeBytes ?? 0)}`
+                    ? `Fresh Custom Render (${activeTheme.label}) · ${formatFileSize(customState.renderedVideoSizeBytes ?? 0)}`
                     : activeLesson.prebuiltSpecs}
                 </div>
                 <div className="flex items-center gap-2">
@@ -938,7 +1476,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                     Forensic Asset Audit · roseram.com/training/videos
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Real measurements pulled from{" "}
+                    Measured directly from{" "}
                     <span className="font-mono">
                       /training-videos/{activeLesson.id}.mp4
                     </span>{" "}
@@ -1002,19 +1540,30 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                     <div className="flex justify-between py-1.5 border-b border-emerald-100">
                       <dt className="text-slate-500">Voice Performance</dt>
                       <dd className="font-mono text-emerald-800 font-semibold text-right">
-                        Human-grade Gemini Charon · 48 kHz Stereo
+                        {activeLesson.prebuiltVoice}
                       </dd>
                     </div>
                     <div className="flex justify-between py-1.5 border-b border-emerald-100">
-                      <dt className="text-slate-500">Video Mastering</dt>
-                      <dd className="font-mono text-slate-900 tabular-nums font-medium">
-                        1920×1080 Full HD · 20 fps Fluid Motion
+                      <dt className="text-slate-500">Visual Art Direction</dt>
+                      <dd className="font-mono text-slate-900 font-medium text-right">
+                        {activeTheme.label} · 1920×1080 Full HD
+                      </dd>
+                    </div>
+                    <div className="flex justify-between py-1.5 border-b border-emerald-100">
+                      <dt className="text-slate-500">Master Runtime</dt>
+                      <dd className="font-mono text-emerald-800 font-semibold tabular-nums text-right">
+                        {formatTimecode(
+                          activeLocalDeepDive?.durationSec ??
+                            activeLesson.prebuiltDurationSec ??
+                            3760
+                        )}{" "}
+                        · Full Deep-Dive Masterclass
                       </dd>
                     </div>
                     <div className="flex justify-between py-1.5 border-b border-emerald-100">
                       <dt className="text-slate-500">Audio Loudness</dt>
                       <dd className="font-mono text-slate-900 tabular-nums">
-                        Broadcast -16 LUFS · Highpass 65 Hz
+                        Broadcast Mastered · Highpass 65 Hz
                       </dd>
                     </div>
                   </dl>
@@ -1029,15 +1578,15 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                     <li className="flex items-start gap-2">
                       <span className="text-emerald-600 font-mono">✓</span>
                       <span>
-                        Kinetic typography, animated before/after splits, live
-                        typing Workspace simulator & moving data-flow diagrams
+                        8 distinct procedural visual themes (light & dark), animated
+                        layer stacks, live metric bars & Workspace typing demos
                       </span>
                     </li>
                     <li className="flex items-start gap-2">
                       <span className="text-emerald-600 font-mono">✓</span>
                       <span>
-                        Eliminates robotic boilerplate filler — tight, high-retention
-                        studio instruction
+                        Zero monotone boilerplate — crisp, high-retention lessons
+                        tailored to each of the 24 Roseram episodes
                       </span>
                     </li>
                   </ul>
@@ -1132,22 +1681,141 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
             </div>
           )}
 
-          {/* Voiceover Re-Synthesis & Fluid 1080p MP4 Studio Controls */}
+          {/* 1-Hour YouTube Release Workflow: Download -> Upload -> Embed YouTube & Clear Local File */}
+          <div className="mt-5 rounded-xl border border-slate-200 bg-[#F8F9FB] p-4 sm:p-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs font-mono font-bold text-slate-900 uppercase tracking-wide">
+                  <Youtube className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>
+                    1-Hour YouTube Pipeline · Episode{" "}
+                    {String(activeLesson.number).padStart(2, "0")}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                  1) Download the 1-hour 1080p master · 2) Upload to YouTube ·
+                  3) Paste the YouTube URL below to embed &amp; clear the local
+                  file before building the next episode.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {activeLocalDeepDive ? (
+                  <button
+                    type="button"
+                    onClick={handleDownloadOneHourMp4}
+                    disabled={downloading1HrPct !== null}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {downloading1HrPct !== null ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span className="tabular-nums">
+                          {downloading1HrPct}%
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          Download 1-Hour .MP4 (
+                          {formatFileSize(activeLocalDeepDive.sizeBytes)})
+                        </span>
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartOneHourBuild}
+                    disabled={Boolean(
+                      deepDiveJob &&
+                        (deepDiveJob.status === "scripting" ||
+                          deepDiveJob.status === "synthesizing" ||
+                          deepDiveJob.status === "rendering")
+                    )}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Build 1-Hour Master</span>
+                  </button>
+                )}
+
+                {localDeepDives.length > 0 && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-600 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 tabular-nums">
+                    <HardDrive className="w-3.5 h-3.5 text-slate-400" />
+                    <span>
+                      Local 1-hr library: {localDeepDives.length}/24 (
+                      {formatFileSize(totalLocalDeepDiveBytes)})
+                    </span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-3.5 pt-3.5 border-t border-slate-200/90 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <input
+                type="url"
+                value={youtubeUrlInput}
+                onChange={(e) => setYoutubeUrlInput(e.target.value)}
+                placeholder="Paste YouTube URL after uploading (https://youtu.be/… or https://youtube.com/watch?v=…)"
+                className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-slate-500 font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => handleSaveYoutubeAndClear(true)}
+                disabled={isSavingYoutube || !youtubeUrlInput.trim()}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-45 shrink-0"
+              >
+                {isSavingYoutube ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Youtube className="w-3.5 h-3.5" />
+                )}
+                <span>Embed YouTube &amp; Clear Local File</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Voiceover Re-Synthesis, Theme Customizer & Fluid 1080p MP4 Studio Controls */}
           <div className="mt-5 grid grid-cols-1 xl:grid-cols-12 gap-5">
-            {/* Script & Voiceover Mastering Panel */}
+            {/* Script, Visual Theme & Voiceover Mastering Panel */}
             <div className="xl:col-span-7 rounded-xl border border-slate-200 bg-white p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
-                    Studio Voiceover & Fluid 1080p Producer
+                    Studio Voiceover, Visual Theme & 1080p Producer
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Edit narration copy, switch studio voices, or render a fresh
-                    1920×1080 20 fps MP4 for any of the 24 lessons.
+                    Switch visual themes, swap studio voices, edit copy, or
+                    re-render any of the 24 training lessons.
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-1.5 bg-[#F8F9FB] border border-slate-200 rounded-md px-2 py-1">
+                    <Palette className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <select
+                      value={activeThemeId}
+                      onChange={(e) => {
+                        const nextTheme = e.target.value as TrainingVisualThemeId;
+                        setThemeByLesson((prev) => ({
+                          ...prev,
+                          [activeLesson.id]: nextTheme,
+                        }));
+                        setStageMode("live");
+                      }}
+                      className="text-xs font-medium bg-transparent text-slate-800 focus:outline-none cursor-pointer"
+                      aria-label="Visual Theme"
+                    >
+                      {THEME_LIST.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.label} ({t.isLight ? "Light" : "Dark"})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   <select
                     value={selectedVoice}
                     onChange={(e) =>
@@ -1222,11 +1890,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                     ) : (
                       <>
                         <Film className="w-3.5 h-3.5" />
-                        <span>
-                          {hasMasterVideo
-                            ? "Re-Render Fluid 1080p .MP4"
-                            : "Produce & Render 1080p .MP4"}
-                        </span>
+                        <span>Re-Render 1080p ({activeTheme.label})</span>
                       </>
                     )}
                   </button>
@@ -1276,10 +1940,11 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
 
               <div className="pt-3 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
                 <span>
-                  Track: <strong className="text-slate-800">{activeLesson.level}</strong>
+                  Track:{" "}
+                  <strong className="text-slate-800">{activeLesson.level}</strong>
                 </span>
                 <span className="font-mono tabular-nums">
-                  {activeScenes.length} Animated Scenes
+                  {activeScenes.length} Animated Scenes · {activeTheme.label}
                 </span>
               </div>
             </div>
