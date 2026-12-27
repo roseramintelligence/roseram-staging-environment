@@ -7,7 +7,17 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
+import { geminiGenerateContent } from "./src/lib/geminiRestClient.ts";
 import { renderTrainingFluidMp4 } from "./src/lib/trainingServerRenderer.ts";
+import type { TrainingVisualThemeId } from "./src/lib/trainingVideoRenderer.ts";
+import { ROSERAM_SUITE_EPISODES } from "./src/data/roseramSuiteCatalog.ts";
+import {
+  getSuiteMastersState,
+  resolveSuiteMasterFilePath,
+  enqueueSuite60MinBuilds,
+  cancelSuite60MinQueue,
+  clearRuntimeSuiteMasters,
+} from "./src/lib/suiteMasterEngine.ts";
 import {
   getDeepDiveStudioState,
   startOneHourDeepDiveBuild,
@@ -19,17 +29,7 @@ import {
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const ALLOWED_VOICES = new Set(["Charon", "Fenrir", "Puck", "Kore", "Zephyr"]);
-const ALLOWED_MODELS = new Set([
-  "gemini-3.8-flash-lite-tts",
-  "gemini-3.8-flash-tts",
-]);
-
-// Dedicated v1beta client for Gemini 3.8 TTS (required for speechMetadata & speechConfig)
-const ttsAi = new GoogleGenAI({
+const audioAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: "v1beta",
   httpOptions: {
@@ -38,6 +38,15 @@ const ttsAi = new GoogleGenAI({
     },
   },
 });
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ALLOWED_VOICES = new Set(["Charon", "Fenrir", "Puck", "Kore", "Zephyr"]);
+const ALLOWED_MODELS = new Set([
+  "gemini-3.8-flash-lite-tts",
+  "gemini-3.8-flash-tts",
+]);
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -72,8 +81,10 @@ async function synthesizeWithRetry(params: {
         part.speechMetadata = { style: style.trim() };
       }
 
-      const response = await ttsAi.models.generateContent({
+      const response = await geminiGenerateContent({
         model,
+        apiVersion: "v1beta",
+        userAgent: "aistudio-build",
         contents: [
           {
             role: "user",
@@ -142,26 +153,6 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
   });
-
-  // Allowlisted pre-rendered production MP4 episodes
-  const PREBUILT_EPISODES: Record<string, string> = {
-    ep1: "super-intelligence-ep1-roseram.mp4",
-    ep2: "super-intelligence-ep2-roseram.mp4",
-    ep3: "super-intelligence-ep3-roseram.mp4",
-    ep4: "super-intelligence-ep4-roseram.mp4",
-    ep5: "super-intelligence-ep5-roseram.mp4",
-    ep6: "super-intelligence-ep6-roseram.mp4",
-    ep7: "super-intelligence-ep7-roseram.mp4",
-    ep8: "super-intelligence-ep8-roseram.mp4",
-    ep9: "super-intelligence-ep9-roseram.mp4",
-    ep10: "super-intelligence-ep10-roseram.mp4",
-    ep11: "super-intelligence-ep11-roseram.mp4",
-    ep12: "super-intelligence-ep12-roseram.mp4",
-    ep13: "super-intelligence-ep13-roseram.mp4",
-    ep14: "super-intelligence-ep14-roseram.mp4",
-    ep15: "super-intelligence-ep15-roseram.mp4",
-    ep16: "super-intelligence-ep16-roseram.mp4",
-  };
 
   const resolvePublicAsset = (filename: string): string | null => {
     const candidates = [
@@ -245,266 +236,195 @@ async function startServer() {
     }
   });
 
-  // 100% Free, Zero-API Local FFmpeg Production MP4 Video Renderer
-  app.post(
-    "/api/video/render",
-    express.json({ limit: "80mb" }),
-    async (req, res) => {
-      let tempDir: string | null = null;
+  app.post("/api/tts/dual-host", async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(500).json({
+          error:
+            "GEMINI_API_KEY is not configured. Please check your API key in Settings > Secrets.",
+        });
+      }
+
+      const {
+        dialogue = [],
+        hostAVoice = "Fenrir",
+        hostBVoice = "Puck",
+      } = req.body ?? {};
+
+      if (!Array.isArray(dialogue) || dialogue.length === 0 || dialogue.length > 20) {
+        return res.status(400).json({
+          error: "Provide between 1 and 20 dialogue turns for dual-host synthesis.",
+        });
+      }
+
+      const safeHostA = ALLOWED_VOICES.has(hostAVoice) ? hostAVoice : "Fenrir";
+      const safeHostB = ALLOWED_VOICES.has(hostBVoice) ? hostBVoice : "Puck";
+
+      const normalizedTurns = dialogue.map(
+        (turn: { speaker?: string; style?: string; text?: string }) => {
+          const speaker = turn.speaker === "Devon" ? "Devon" : "Marcus";
+          const style =
+            typeof turn.style === "string" && turn.style.trim()
+              ? turn.style.trim().slice(0, 220)
+              : speaker === "Marcus"
+                ? "Loud, bold, charismatic, high-conviction founder with intense energy"
+                : "Enthusiastic, sharp, unapologetic co-host with punchy rhythm";
+          const spoken = applyBrandPronunciation(
+            String(turn.text ?? "").trim().slice(0, 900)
+          );
+          return { speaker, style, spoken };
+        }
+      );
+
+      const input = normalizedTurns.map(({ speaker, style, spoken }) => ({
+        type: "text" as const,
+        text: `${speaker}: ${spoken}`,
+        annotations: [
+          {
+            type: "speech_metadata" as const,
+            speaker,
+            style,
+          },
+        ],
+      }));
 
       try {
-        const {
-          frames,
-          startSec = 0,
-          endSec = 10,
-          width = 1280,
-          height = 720,
-          fps = 30,
-          audioSource = "default",
-          episodeId = "ep1",
-          customAudioBase64,
-          customAudioExt = "mp3",
-          filename = "super-intelligence-ep2-roseram.mp4",
-        } = req.body ?? {};
+        const interaction = await audioAi.interactions.create({
+          model: "gemini-3.8-flash-tts",
+          input: input as never,
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: {
+              speakers: [
+                { speaker: "Marcus", voice: safeHostA },
+                { speaker: "Devon", voice: safeHostB },
+              ],
+            } as never,
+          },
+          store: false,
+        });
 
-        if (!Array.isArray(frames) || frames.length === 0 || frames.length > 260) {
-          return res.status(400).json({
-            error: "Expected between 1 and 260 slide frames to render.",
+        const outputAudio = (
+          interaction as unknown as {
+            output_audio?: { data?: string; mime_type?: string };
+          }
+        ).output_audio;
+
+        if (outputAudio?.data) {
+          return res.json({
+            audioBase64: outputAudio.data,
+            mimeType: outputAudio.mime_type || "audio/wav",
           });
         }
-
-        const safeStart = Math.max(0, Number(startSec) || 0);
-        const safeEnd = Math.max(safeStart + 0.5, Number(endSec) || safeStart + 10);
-        const clipDuration = Math.min(3600, safeEnd - safeStart);
-
-        const safeW = width === 1920 ? 1920 : 1280;
-        const safeH = safeW === 1920 ? 1080 : 720;
-        const safeFps = fps === 24 ? 24 : 30;
-        const safeFilename =
-          String(filename || "roseram-video.mp4")
-            .replace(/[^a-zA-Z0-9._-]+/g, "-")
-            .replace(/^-+|-+$/g, "") || "roseram-video.mp4";
-        const finalName = safeFilename.endsWith(".mp4")
-          ? safeFilename
-          : `${safeFilename}.mp4`;
-
-        tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "roseram-mp4-"));
-
-        // Write slide cue frames & build FFmpeg concat demuxer manifest
-        const concatLines: string[] = [];
-        let lastFrameFile = "";
-
-        for (let i = 0; i < frames.length; i++) {
-          const item = frames[i];
-          if (
-            !item ||
-            typeof item.dataUrl !== "string" ||
-            typeof item.durationSec !== "number" ||
-            !Number.isFinite(item.durationSec) ||
-            item.durationSec <= 0
-          ) {
-            return res.status(400).json({
-              error: `Invalid frame payload at index ${i}.`,
-            });
-          }
-
-          const match = item.dataUrl.match(
-            /^data:image\/(jpeg|jpg|png);base64,([A-Za-z0-9+/=]+)$/
-          );
-          if (!match) {
-            return res.status(400).json({
-              error: `Unsupported image encoding at frame ${i}.`,
-            });
-          }
-
-          const ext = match[1] === "png" ? "png" : "jpg";
-          const frameName = `frame_${String(i).padStart(4, "0")}.${ext}`;
-          const framePath = path.join(tempDir, frameName);
-          await fs.writeFile(framePath, Buffer.from(match[2], "base64"));
-
-          const dur = Math.max(0.1, Math.min(600, item.durationSec));
-          concatLines.push(`file '${frameName}'`);
-          concatLines.push(`duration ${dur.toFixed(3)}`);
-          lastFrameFile = frameName;
-        }
-
-        // FFmpeg concat demuxer requires repeating the final file entry without duration
-        if (lastFrameFile) {
-          concatLines.push(`file '${lastFrameFile}'`);
-        }
-
-        const concatPath = path.join(tempDir, "frames.txt");
-        await fs.writeFile(concatPath, concatLines.join("\n"), "utf8");
-
-        // Resolve audio input file (optional: supports "default", "custom", or "none")
-        let audioPath: string | null = null;
-        if (audioSource === "none") {
-          audioPath = null;
-        } else if (
-          audioSource === "custom" &&
-          typeof customAudioBase64 === "string" &&
-          customAudioBase64.length > 0
-        ) {
-          const safeExt = /^(mp3|wav|m4a|ogg)$/i.test(String(customAudioExt))
-            ? String(customAudioExt).toLowerCase()
-            : "mp3";
-          const cleanB64 = customAudioBase64.replace(/^data:[^;]+;base64,/, "");
-          audioPath = path.join(tempDir, `custom_audio.${safeExt}`);
-          await fs.writeFile(audioPath, Buffer.from(cleanB64, "base64"));
-        } else {
-          const mp4Filename = PREBUILT_EPISODES[String(episodeId)];
-          const mp4Path = mp4Filename ? resolvePublicAsset(mp4Filename) : null;
-          if (mp4Path) {
-            audioPath = mp4Path;
-          } else {
-            return res.status(404).json({
-              error: "Default voiceover media not found on server.",
-            });
-          }
-        }
-
-        const outputPath = path.join(tempDir, "output.mp4");
-
-        const ffmpegArgs: string[] = [
-          "-y",
-          "-f",
-          "concat",
-          "-safe",
-          "0",
-          "-i",
-          concatPath,
-        ];
-
-        if (audioPath) {
-          ffmpegArgs.push(
-            "-ss",
-            safeStart.toFixed(3),
-            "-t",
-            clipDuration.toFixed(3),
-            "-i",
-            audioPath,
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0"
-          );
-        } else {
-          ffmpegArgs.push("-map", "0:v:0");
-        }
-
-        ffmpegArgs.push(
-          "-vf",
-          `fps=${safeFps},scale=${safeW}:${safeH}:flags=lanczos,format=yuv420p`,
-          "-c:v",
-          "libx264",
-          "-preset",
-          "veryfast",
-          "-profile:v",
-          "high",
-          "-level",
-          "4.1",
-          "-tune",
-          "stillimage",
-          "-crf",
-          "19",
-          "-pix_fmt",
-          "yuv420p"
+      } catch (primaryErr) {
+        console.warn(
+          "[Dual-Host TTS] Primary gemini-3.8-flash-tts failed, falling back to gemini-3.8-flash-lite-tts turn-by-turn:",
+          primaryErr instanceof Error ? primaryErr.message : primaryErr
         );
+      }
 
-        if (audioPath) {
-          ffmpegArgs.push(
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2"
-          );
+      // Fallback: synthesize each speaker turn on gemini-3.8-flash-lite-tts and stitch cleanly via FFmpeg
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "roseram-dual-"));
+      try {
+        const turnFiles: string[] = [];
+        for (let i = 0; i < normalizedTurns.length; i++) {
+          const { speaker, style, spoken } = normalizedTurns[i];
+          const voice = speaker === "Devon" ? safeHostB : safeHostA;
+          const cleanSpoken = spoken.replace(/\|[^|]+\|/g, "").trim();
+          const turnRes = await audioAi.interactions.create({
+            model: "gemini-3.8-flash-lite-tts",
+            input: [
+              {
+                type: "text" as const,
+                text: cleanSpoken,
+                annotations: [
+                  {
+                    type: "speech_metadata" as const,
+                    style,
+                  },
+                ],
+              },
+            ] as never,
+            response_format: { type: "audio" },
+            generation_config: {
+              speech_config: {
+                voice,
+              } as never,
+            },
+            store: false,
+          });
+
+          const turnAudio = (
+            turnRes as unknown as {
+              output_audio?: { data?: string; mime_type?: string };
+            }
+          ).output_audio;
+
+          if (!turnAudio?.data) {
+            throw new Error(`Fallback TTS returned empty audio on turn ${i + 1}`);
+          }
+
+          const ext = turnAudio.mime_type?.includes("mp3") ? "mp3" : "wav";
+          const turnPath = path.join(tmpDir, `turn-${String(i).padStart(2, "0")}.${ext}`);
+          await fs.writeFile(turnPath, Buffer.from(turnAudio.data, "base64"));
+          turnFiles.push(turnPath);
         }
 
-        ffmpegArgs.push(
-          "-t",
-          clipDuration.toFixed(3),
-          "-movflags",
-          "+faststart",
-          outputPath
-        );
+        const outWav = path.join(tmpDir, "merged.wav");
+        const ffmpegArgs: string[] = [];
+        for (const f of turnFiles) {
+          ffmpegArgs.push("-i", f);
+        }
+        const filterInputs = turnFiles
+          .map((_, idx) => `[${idx}:a]aresample=24000,aformat=channel_layouts=mono[a${idx}]`)
+          .join(";");
+        const concatRefs = turnFiles.map((_, idx) => `[a${idx}]`).join("");
+        const filterComplex = `${filterInputs};${concatRefs}concat=n=${turnFiles.length}:v=0:a=1,highpass=f=65,loudnorm=I=-16:TP=-1.5:LRA=11[out]`;
 
         await new Promise<void>((resolve, reject) => {
-          const proc = spawn("ffmpeg", ffmpegArgs, {
-            stdio: ["ignore", "ignore", "pipe"],
+          const proc = spawn(
+            "ffmpeg",
+            [
+              "-y",
+              ...ffmpegArgs,
+              "-filter_complex",
+              filterComplex,
+              "-map",
+              "[out]",
+              "-ar",
+              "24000",
+              "-ac",
+              "1",
+              outWav,
+            ],
+            { stdio: ["ignore", "ignore", "pipe"] }
+          );
+          let stderr = "";
+          proc.stderr.on("data", (chunk) => {
+            stderr += chunk.toString();
           });
-          let stderrTail = "";
-
-          proc.stderr.on("data", (chunk: Buffer) => {
-            stderrTail = (stderrTail + chunk.toString()).slice(-1800);
-          });
-
-          const onClientAbort = () => {
-            if (!proc.killed) proc.kill("SIGKILL");
-          };
-          req.on("close", onClientAbort);
-
-          proc.on("error", (err) => {
-            req.off("close", onClientAbort);
-            reject(err);
-          });
-
+          proc.on("error", reject);
           proc.on("close", (code) => {
-            req.off("close", onClientAbort);
-            if (code === 0) {
-              resolve();
-            } else {
-              reject(
-                new Error(
-                  `FFmpeg exited with code ${code}: ${stderrTail.trim().split("\n").slice(-3).join(" | ")}`
-                )
-              );
-            }
+            if (code === 0) resolve();
+            else reject(new Error(`FFmpeg stitch failed (${code}): ${stderr.slice(-240)}`));
           });
         });
 
-        const stat = await fs.stat(outputPath);
-        res.setHeader("Content-Type", "video/mp4");
-        res.setHeader("Content-Length", String(stat.size));
-        res.setHeader(
-          "Content-Disposition",
-          `attachment; filename="${finalName}"`
-        );
-
-        const stream = createReadStream(outputPath);
-        const dirToClean = tempDir;
-        tempDir = null;
-
-        stream.on("close", () => {
-          fs.rm(dirToClean, { recursive: true, force: true }).catch(() => {});
+        const mergedBuf = await fs.readFile(outWav);
+        return res.json({
+          audioBase64: mergedBuf.toString("base64"),
+          mimeType: "audio/wav",
         });
-        stream.on("error", (err) => {
-          console.error("[Video Stream Error]", err);
-          fs.rm(dirToClean, { recursive: true, force: true }).catch(() => {});
-          if (!res.headersSent) {
-            res.status(500).json({ error: "Failed to stream rendered MP4." });
-          }
-        });
-
-        stream.pipe(res);
-      } catch (err: unknown) {
-        if (tempDir) {
-          fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-        }
-        console.error("[Video Render Error]", err);
-        if (!res.headersSent) {
-          const message =
-            err instanceof Error
-              ? err.message
-              : "Server video rendering failed.";
-          res.status(500).json({ error: message });
-        }
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       }
+    } catch (err: unknown) {
+      console.error("[Dual-Host TTS Error]", err);
+      const message =
+        err instanceof Error ? err.message : "Dual-host synthesis failed.";
+      return res.status(500).json({ error: message });
     }
-  );
+  });
 
   // Helper for reliable HTTP 206 Range streaming (caps open-ended ranges to 4 MiB chunks for instant seek & Cloud Run compatibility)
   const streamMediaWithRanges = async (
@@ -620,9 +540,9 @@ async function startServer() {
             "-c:a",
             "libmp3lame",
             "-b:a",
-            "64k",
+            "128k",
             "-ar",
-            "24000",
+            "44100",
             "-ac",
             "1",
             tmpOut,
@@ -652,109 +572,16 @@ async function startServer() {
     }
   };
 
-  app.get("/api/video/stream/:episodeId", async (req, res) => {
-    const filename = PREBUILT_EPISODES[req.params.episodeId];
-    if (!filename) {
-      return res.status(404).json({ error: "Episode video not found." });
-    }
-    const filePath = resolvePublicAsset(filename);
-    if (!filePath) {
-      return res.status(404).json({ error: "Rendered MP4 asset not found." });
-    }
-    return streamMediaWithRanges(req, res, filePath, "video/mp4");
-  });
-
-  app.get("/api/video/download/:episodeId", async (req, res) => {
-    const filename = PREBUILT_EPISODES[req.params.episodeId];
-    if (!filename) {
-      return res.status(404).json({ error: "Episode video not found." });
-    }
-    const filePath = resolvePublicAsset(filename);
-    if (!filePath) {
-      return res.status(404).json({ error: "Rendered MP4 asset not found." });
-    }
-    return streamMediaWithRanges(req, res, filePath, "video/mp4", filename);
-  });
-
-  app.get("/api/audio/stream/:episodeId", async (req, res) => {
-    const epId = req.params.episodeId;
-    const mp4Name = PREBUILT_EPISODES[epId];
-    if (!mp4Name) {
-      return res.status(404).json({ error: "Episode audio not found." });
-    }
-    const mp4Path = resolvePublicAsset(mp4Name);
-    if (!mp4Path) {
-      return res.status(404).json({ error: "Episode media asset not found." });
-    }
-    try {
-      const mp3Path = await ensureExtractedMp3(`podcast-${epId}`, mp4Path);
-      return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
-    } catch (err) {
-      console.error("[Audio Stream Extract Error]", err);
-      return res.status(500).json({ error: "Could not prepare episode audio." });
-    }
-  });
-
-  app.get("/api/audio/download/:episodeId", async (req, res) => {
-    const epId = req.params.episodeId;
-    const mp4Name = PREBUILT_EPISODES[epId];
-    if (!mp4Name) {
-      return res.status(404).json({ error: "Episode audio not found." });
-    }
-    const mp4Path = resolvePublicAsset(mp4Name);
-    if (!mp4Path) {
-      return res.status(404).json({ error: "Episode media asset not found." });
-    }
-    try {
-      const mp3Path = await ensureExtractedMp3(`podcast-${epId}`, mp4Path);
-      return streamMediaWithRanges(
-        req,
-        res,
-        mp3Path,
-        "audio/mpeg",
-        `super-intelligence-${epId}-roseram.mp3`
-      );
-    } catch (err) {
-      console.error("[Audio Download Extract Error]", err);
-      return res.status(500).json({ error: "Could not prepare episode MP3." });
-    }
-  });
-
   // =========================================================================
   // ROSERAM TRAINING STUDIO ROUTES (/api/training/*)
   // =========================================================================
   const PREBUILT_TRAINING_SLUGS = new Set([
-    // Chapter 1: Find your unfair advantage
-    "choose-one-goal",
-    "find-your-first-audience",
-    "shape-a-simple-offer",
-    "how-models-work",
-    "workspace-first-plan",
-    "build-a-small-routine",
-    // Chapter 2: From blank page to working parts
-    "html-css-javascript",
-    "choose-a-stack",
-    "build-one-component",
-    "test-and-fix",
-    "connect-tools-safely",
-    "hosting-and-env",
-    // Chapter 3: Make the work worth doing
-    "launch-a-small-site",
-    "choose-your-work-path",
-    "choose-a-business-type",
-    "measure-and-improve",
-    "compare-agentic-tools",
-    "make-your-first-ai-project",
-    // Chapter 4: Earn attention. Build trust.
-    "partner-link-and-offer",
-    "partner-creative-and-caption",
-    "partner-publish-and-schedule",
-    "partner-understand-reports",
-    "partner-improve-campaign",
+    // Chapter 4: Earn attention. Build trust. (#24–#25)
     "partner-launch-checklist",
+    "scale-what-works",
   ]);
 
-  const ALLOWED_TRAINING_THEMES = new Set([
+  const ALLOWED_TRAINING_THEMES = new Set<string>([
     "volcanic-ember",
     "editorial-ivory",
     "emerald-atelier",
@@ -763,27 +590,177 @@ async function startServer() {
     "midnight-plum",
     "arctic-slate",
     "graphite-gold",
+    "spark-navy",
+    "neural-forest",
+    "agentic-burgundy",
+    "hyper-obsidian",
+    "apex-sovereign",
   ]);
+
+  // =========================================================================
+  // ROSERAM 5-TIER PRODUCT SUITE ROUTES (/api/suite/*)
+  // =========================================================================
+  const SUITE_EPISODE_SLUGS = new Set(ROSERAM_SUITE_EPISODES.map((e) => e.id));
+
+  const resolveSuiteVideoAsset = (slug: string) => {
+    if (!SUITE_EPISODE_SLUGS.has(slug)) return null;
+    const found = resolveSuiteMasterFilePath(slug);
+    if (found) {
+      const ep = ROSERAM_SUITE_EPISODES.find((e) => e.id === slug);
+      const epTag = ep ? `ep${String(ep.number).padStart(2, "0")}-` : "";
+      const downloadName = `roseram-${epTag}${slug}-hd.mp4`;
+      return {
+        filePath: found.filePath,
+        filename: found.filename,
+        downloadName,
+        contentType: "video/mp4",
+      };
+    }
+    const filename = `suite-${slug}.mp4`;
+    const filePath = resolvePublicAsset(filename);
+    return filePath
+      ? {
+          filePath,
+          filename,
+          downloadName: `roseram-${filename}`,
+          contentType: "video/mp4",
+        }
+      : null;
+  };
+
+  app.get("/api/suite/masters/status", (_req, res) => {
+    return res.json(getSuiteMastersState());
+  });
+
+  app.post("/api/suite/masters/build/:slug", (req, res) => {
+    const slug = req.params.slug;
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Product suite lesson not found." });
+    }
+    try {
+      const state = enqueueSuite60MinBuilds([slug]);
+      return res.status(202).json({ ok: true, state });
+    } catch (err: unknown) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not queue 60-min master build.",
+      });
+    }
+  });
+
+  app.post("/api/suite/masters/queue", (req, res) => {
+    const rawSlugs = Array.isArray(req.body?.slugs) ? req.body.slugs : [];
+    const slugs = rawSlugs.map((s: unknown) => String(s)).filter((s: string) => SUITE_EPISODE_SLUGS.has(s));
+    if (slugs.length === 0) {
+      return res.status(400).json({ error: "Provide at least one valid episode slug to queue." });
+    }
+    try {
+      const state = enqueueSuite60MinBuilds(slugs);
+      return res.status(202).json({ ok: true, queuedCount: slugs.length, state });
+    } catch (err: unknown) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Could not start batch render queue.",
+      });
+    }
+  });
+
+  app.post("/api/suite/masters/cancel", (_req, res) => {
+    return res.json({ ok: true, state: cancelSuite60MinQueue() });
+  });
+
+  app.delete("/api/suite/masters/cache/:slug", (req, res) => {
+    const slug = req.params.slug;
+    if (slug !== "all" && !SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Product suite lesson not found." });
+    }
+    const result = clearRuntimeSuiteMasters(slug === "all" ? undefined : slug);
+    return res.json({ ...result, state: getSuiteMastersState() });
+  });
+
+  app.get("/api/suite/video/stream/:slug", async (req, res) => {
+    const found = resolveSuiteVideoAsset(req.params.slug);
+    if (!found) {
+      return res.status(404).json({
+        error: "60-minute HD master not rendered yet. Click 'Render 60-Min HD .MP4' to produce it.",
+      });
+    }
+    return streamMediaWithRanges(req, res, found.filePath, found.contentType);
+  });
+
+  app.get("/api/suite/video/download/:slug", async (req, res) => {
+    const found = resolveSuiteVideoAsset(req.params.slug);
+    if (!found) {
+      return res.status(404).json({
+        error: "60-minute HD master not rendered yet. Click 'Render 60-Min HD .MP4' to produce it.",
+      });
+    }
+    return streamMediaWithRanges(
+      req,
+      res,
+      found.filePath,
+      found.contentType,
+      found.downloadName
+    );
+  });
+
+  app.get("/api/suite/audio/stream/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    const found = resolveSuiteVideoAsset(slug);
+    if (!found) {
+      return res.status(404).json({ error: "Product suite episode audio not found." });
+    }
+    try {
+      const mp3Path = await ensureExtractedMp3(`suite-v2-${slug}-${found.filename}`, found.filePath);
+      return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
+    } catch (err) {
+      console.error("[Suite Audio Extract Error]", err);
+      return res.status(500).json({ error: "Could not prepare episode audio." });
+    }
+  });
+
+  app.get("/api/suite/audio/download/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    const found = resolveSuiteVideoAsset(slug);
+    if (!found) {
+      return res.status(404).json({ error: "Product suite episode audio not found." });
+    }
+    try {
+      const mp3Path = await ensureExtractedMp3(`suite-v2-${slug}-${found.filename}`, found.filePath);
+      return streamMediaWithRanges(
+        req,
+        res,
+        mp3Path,
+        "audio/mpeg",
+        `roseram-suite-${slug}.mp3`
+      );
+    } catch (err) {
+      console.error("[Suite Audio Download Error]", err);
+      return res.status(500).json({ error: "Could not prepare episode MP3." });
+    }
+  });
 
   const resolveTrainingVideoAsset = (slug: string) => {
     if (!PREBUILT_TRAINING_SLUGS.has(slug)) return null;
     const deepDivePath = getLocalDeepDiveFilePath(slug);
     if (deepDivePath) {
+      const isWebm = deepDivePath.endsWith(".webm");
       return {
         filePath: deepDivePath,
-        filename: `training-${slug}-1hr-1080p.mp4`,
+        filename: `training-${slug}-1hr-1080p.${isWebm ? "webm" : "mp4"}`,
+        contentType: isWebm ? "video/webm" : "video/mp4",
       };
     }
     const fallbackName = `training-${slug}.mp4`;
     const fallbackPath = resolvePublicAsset(fallbackName);
-    return fallbackPath ? { filePath: fallbackPath, filename: fallbackName } : null;
+    return fallbackPath
+      ? { filePath: fallbackPath, filename: fallbackName, contentType: "video/mp4" }
+      : null;
   };
 
-  app.get("/assets/training-:slug.mp4", async (req, res, next) => {
+  app.get("/assets/training-:slug.:ext(mp4|webm)", async (req, res, next) => {
     const slug = req.params.slug.replace(/-1hr$/, "");
     const found = resolveTrainingVideoAsset(slug);
     if (!found) return next();
-    return streamMediaWithRanges(req, res, found.filePath, "video/mp4");
+    return streamMediaWithRanges(req, res, found.filePath, found.contentType);
   });
 
   app.get("/api/training/video/stream/:slug", async (req, res) => {
@@ -791,7 +768,7 @@ async function startServer() {
     if (!found) {
       return res.status(404).json({ error: "Training video not found." });
     }
-    return streamMediaWithRanges(req, res, found.filePath, "video/mp4");
+    return streamMediaWithRanges(req, res, found.filePath, found.contentType);
   });
 
   app.get("/api/training/video/download/:slug", async (req, res) => {
@@ -803,7 +780,7 @@ async function startServer() {
       req,
       res,
       found.filePath,
-      "video/mp4",
+      found.contentType,
       `roseram-${found.filename}`
     );
   });
@@ -891,7 +868,8 @@ async function startServer() {
     if (!filePath) {
       return res.status(404).json({ error: "No local 1-hour master exists for this episode." });
     }
-    return streamMediaWithRanges(req, res, filePath, "video/mp4");
+    const contentType = filePath.endsWith(".webm") ? "video/webm" : "video/mp4";
+    return streamMediaWithRanges(req, res, filePath, contentType);
   });
 
   app.get("/api/training/deep-dive/download/:slug", async (req, res) => {
@@ -903,12 +881,13 @@ async function startServer() {
     if (!filePath) {
       return res.status(404).json({ error: "No local 1-hour master exists for this episode." });
     }
+    const isWebm = filePath.endsWith(".webm");
     return streamMediaWithRanges(
       req,
       res,
       filePath,
-      "video/mp4",
-      `roseram-training-${slug}-1hr-1080p.mp4`
+      isWebm ? "video/webm" : "video/mp4",
+      `roseram-training-${slug}-1hr-1080p.${isWebm ? "webm" : "mp4"}`
     );
   });
 
@@ -980,17 +959,11 @@ async function startServer() {
         }
 
         const safeDur = Math.max(5, Math.min(360, Number(durationSec) || 90));
-        const safeThemeId = ALLOWED_TRAINING_THEMES.has(String(themeId))
-          ? (String(themeId) as
-              | "volcanic-ember"
-              | "editorial-ivory"
-              | "emerald-atelier"
-              | "blueprint-cobalt"
-              | "studio-sand"
-              | "midnight-plum"
-              | "arctic-slate"
-              | "graphite-gold")
-          : "volcanic-ember";
+        const safeThemeId: TrainingVisualThemeId = ALLOWED_TRAINING_THEMES.has(
+          String(themeId)
+        )
+          ? (String(themeId) as TrainingVisualThemeId)
+          : "spark-navy";
         const safeSlug = String(slug)
           .toLowerCase()
           .replace(/[^a-z0-9-]+/g, "-")
@@ -1064,78 +1037,6 @@ async function startServer() {
     }
   );
 
-  // Fast cached waveform peaks extraction via local FFmpeg directly from bundled MP4 masters
-  const peaksCache = new Map<string, { durationSec: number; peaks: number[] }>();
-  app.get("/api/audio/peaks/:episodeId", async (req, res) => {
-    const epId = req.params.episodeId;
-    const mp4Name = PREBUILT_EPISODES[epId];
-    if (!mp4Name) {
-      return res.status(404).json({ error: "Episode audio not found." });
-    }
-    const cached = peaksCache.get(epId);
-    if (cached) {
-      return res.json(cached);
-    }
-    const filePath = resolvePublicAsset(mp4Name);
-    if (!filePath) {
-      return res.status(404).json({ error: "Episode media asset not found." });
-    }
-    try {
-      const sampleRate = 2000;
-      const chunks: Buffer[] = [];
-      await new Promise<void>((resolve, reject) => {
-        const proc = spawn(
-          "ffmpeg",
-          [
-            "-v",
-            "error",
-            "-i",
-            filePath,
-            "-ac",
-            "1",
-            "-ar",
-            String(sampleRate),
-            "-f",
-            "s16le",
-            "pipe:1",
-          ],
-          { stdio: ["ignore", "pipe", "ignore"] }
-        );
-        proc.stdout.on("data", (d: Buffer) => chunks.push(d));
-        proc.on("error", reject);
-        proc.on("close", (code) =>
-          code === 0 ? resolve() : reject(new Error(`FFmpeg peaks exit ${code}`))
-        );
-      });
-      const raw = Buffer.concat(chunks);
-      const totalSamples = Math.floor(raw.length / 2);
-      const durationSec = totalSamples / sampleRate;
-      const bins = 180;
-      const blockSize = Math.max(1, Math.floor(totalSamples / bins));
-      const rawPeaks: number[] = [];
-      let maxVal = 0.01;
-      for (let i = 0; i < bins; i++) {
-        const start = i * blockSize;
-        const end = Math.min(totalSamples, start + blockSize);
-        let peak = 0;
-        for (let j = start; j < end; j += 2) {
-          const v = Math.abs(raw.readInt16LE(j * 2)) / 32768;
-          if (v > peak) peak = v;
-        }
-        rawPeaks.push(peak);
-        if (peak > maxVal) maxVal = peak;
-      }
-      const result = {
-        durationSec: Number(durationSec.toFixed(3)),
-        peaks: rawPeaks.map((p) => Number(Math.max(0.08, p / maxVal).toFixed(3))),
-      };
-      peaksCache.set(epId, result);
-      return res.json(result);
-    } catch (err) {
-      console.error("[Audio Peaks Error]", err);
-      return res.status(500).json({ error: "Could not compute waveform peaks." });
-    }
-  });
 
   const distDir = path.resolve(__dirname, "dist");
   const distIndexPath = path.join(distDir, "index.html");

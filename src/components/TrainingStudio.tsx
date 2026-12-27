@@ -28,7 +28,46 @@ import {
   TrainingChapterId,
   TrainingLesson,
 } from "../data/roseramTrainingCatalog";
-import { VOICE_PRESETS, VoicePreset } from "../data/roseramScript";
+
+interface VoicePreset {
+  id: "Charon" | "Fenrir" | "Puck" | "Kore" | "Zephyr";
+  label: string;
+  tone: string;
+  bestFor: string;
+}
+
+const VOICE_PRESETS: VoicePreset[] = [
+  {
+    id: "Charon",
+    label: "Charon",
+    tone: "Deep, grounded baritone",
+    bestFor: "Keynote narration & technical training",
+  },
+  {
+    id: "Fenrir",
+    label: "Fenrir",
+    tone: "Crisp, decisive tenor",
+    bestFor: "High-energy walkthroughs & demos",
+  },
+  {
+    id: "Kore",
+    label: "Kore",
+    tone: "Warm, articulate alto",
+    bestFor: "Editorial explainers & tutorials",
+  },
+  {
+    id: "Zephyr",
+    label: "Zephyr",
+    tone: "Bright, conversational mezzo",
+    bestFor: "Modern builder coaching",
+  },
+  {
+    id: "Puck",
+    label: "Puck",
+    tone: "Dynamic, expressive mid-range",
+    bestFor: "Engaging step-by-step guidance",
+  },
+];
 import {
   renderTrainingFrame,
   buildTrainingCaptionsFromScript,
@@ -159,13 +198,15 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     return ROSERAM_TRAINING_LESSONS[0];
   }, [initialLessonSlug]);
 
-  // Default to "all" so all 24 lessons across all 4 chapters are visible right away
+  // Default to "all" so Episodes 24-25 are visible right away
   const [chapterFilter, setChapterFilter] = useState<ChapterFilter>("all");
   const [selectedLessonId, setSelectedLessonId] = useState<string>(
     initialLesson.id
   );
   const [searchQuery, setSearchQuery] = useState("");
-  const [stageMode, setStageMode] = useState<StageMode>("deep-dive");
+  const [stageMode, setStageMode] = useState<StageMode>(
+    initialLesson.prebuiltReady ? "master" : "deep-dive"
+  );
 
   // Per-lesson editable script, visual theme override & custom synthesized/rendered outputs
   const [scriptsByLesson, setScriptsByLesson] = useState<Record<string, string>>(
@@ -214,6 +255,10 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     type: "info" | "success" | "error";
     text: string;
   } | null>(null);
+  const [videoPlaybackError, setVideoPlaybackError] = useState<string | null>(
+    null
+  );
+  const [videoReloadNonce, setVideoReloadNonce] = useState(0);
 
   // 1-Hour Deep-Dive Studio & YouTube Embed state
   const [localDeepDives, setLocalDeepDives] = useState<LocalDeepDiveFile[]>([]);
@@ -259,16 +304,18 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
 
       if (!initialAutoSwitchedRef.current) {
         initialAutoSwitchedRef.current = true;
-        const hasLocal = files.some((f) => f.slug === initialLesson.id);
-        const hasYt = Boolean(data.youtubeEmbeds?.[initialLesson.id]);
-        if (hasLocal || hasYt) {
-          setStageMode("deep-dive");
+        if (!initialLesson.prebuiltReady) {
+          const hasLocal = files.some((f) => f.slug === initialLesson.id);
+          const hasYt = Boolean(data.youtubeEmbeds?.[initialLesson.id]);
+          if (hasLocal || hasYt) {
+            setStageMode("deep-dive");
+          }
         }
       }
     } catch {
       // ignore transient poll errors
     }
-  }, [initialLesson.id]);
+  }, [initialLesson.id, initialLesson.prebuiltReady]);
 
   useEffect(() => {
     syncDeepDiveStatus();
@@ -344,11 +391,14 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     setDownloading1HrPct(1);
     setNotice(null);
     try {
-      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1hr-1080p.mp4`;
+      const isWebm = activeLocalDeepDive.filename.endsWith(".webm");
+      const ext = isWebm ? "webm" : "mp4";
+      const mime = isWebm ? "video/webm" : "video/mp4";
+      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1hr-1080p.${ext}`;
       await downloadAuthenticatedFile(
         activeLocalDeepDive.downloadUrl,
         filename,
-        "video/mp4",
+        mime,
         (pct) => setDownloading1HrPct(pct)
       );
       setNotice({
@@ -460,13 +510,20 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
   const activeScript =
     scriptsByLesson[activeLesson.id] ?? activeLesson.upgradedScript;
 
+  const isBundledMaster = activeLesson.prebuiltReady;
   const hasMasterVideo = Boolean(
-    customState?.renderedVideoUrl || activeLesson.prebuiltReady
+    customState?.renderedVideoUrl || activeLocalDeepDive || isBundledMaster
   );
   const activeMasterVideoUrl =
-    customState?.renderedVideoUrl || activeLesson.prebuiltVideoUrl || "";
+    customState?.renderedVideoUrl ||
+    activeLocalDeepDive?.streamUrl ||
+    (isBundledMaster ? activeLesson.prebuiltVideoUrl || "" : "");
   const activeLiveAudioUrl =
-    customState?.audioUrl || activeLesson.prebuiltAudioUrl || "";
+    customState?.audioUrl ||
+    (activeLocalDeepDive || isBundledMaster
+      ? activeLesson.prebuiltAudioUrl
+      : "") ||
+    "";
 
   const effectiveDurationSec = useMemo(() => {
     if (customState?.audioDurationSec && customState.audioDurationSec > 2) {
@@ -524,8 +581,11 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
       liveAudioRef.current.currentTime = 0;
     }
     const hasCustomVid = Boolean(customByLesson[lesson.id]?.renderedVideoUrl);
-    setStageMode(hasCustomVid ? "master" : "deep-dive");
+    setStageMode(
+      lesson.prebuiltReady || hasCustomVid ? "master" : "deep-dive"
+    );
     setNotice(null);
+    setVideoPlaybackError(null);
     if (typeof window !== "undefined") {
       const nextUrl = `/training?episode=${encodeURIComponent(lesson.id)}`;
       window.history.replaceState({}, "", nextUrl);
@@ -856,11 +916,14 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     setDownloadingMp4Pct(1);
     setNotice(null);
     try {
-      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1hr-1080p.mp4`;
+      const isWebm = Boolean(activeLocalDeepDive?.filename.endsWith(".webm"));
+      const ext = isWebm ? "webm" : "mp4";
+      const mime = isWebm ? "video/webm" : "video/mp4";
+      const filename = `roseram-training-${String(activeLesson.number).padStart(2, "0")}-${activeLesson.id}-1hr-1080p.${ext}`;
       await downloadAuthenticatedFile(
         activeLocalDeepDive?.downloadUrl || activeLesson.prebuiltDownloadUrl,
         filename,
-        "video/mp4",
+        mime,
         (pct) => setDownloadingMp4Pct(pct)
       );
       setNotice({
@@ -883,14 +946,14 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
   useEffect(() => {
     if (exportSignal !== lastExportSignalRef.current) {
       lastExportSignalRef.current = exportSignal;
-      if (activeLocalDeepDive) {
+      if (activeLocalDeepDive && stageMode === "deep-dive") {
         void handleDownloadOneHourMp4();
       } else {
         void handleDownloadMp4();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [exportSignal, activeLocalDeepDive, handleDownloadMp4]);
+  }, [exportSignal, stageMode, activeLocalDeepDive, handleDownloadMp4]);
 
   const handleDownloadMp3 = async () => {
     if (customState?.audioUrl) {
@@ -936,10 +999,12 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
     } catch {}
   };
 
+  const totalEpisodes = ROSERAM_TRAINING_LESSONS.length;
   const oneHourCount = useMemo(
     () =>
       ROSERAM_TRAINING_LESSONS.filter(
         (l) =>
+          l.prebuiltReady ||
           Boolean(youtubeEmbeds[l.id]) ||
           localDeepDives.some((f) => f.slug === l.id)
       ).length,
@@ -962,36 +1027,36 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
         className="hidden"
       />
 
-      {/* Left Sidebar: All 24 Rebuilt Roseram Training Videos Visible Immediately */}
+      {/* Left Sidebar: Episodes 24-25 */}
       <aside className="w-full lg:w-[340px] xl:w-[360px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-[#F8F9FB] flex flex-col">
         <div className="p-4 border-b border-slate-200 bg-white">
           <div className="flex items-baseline justify-between gap-2">
             <h2 className="text-sm font-bold tracking-tight text-slate-900">
-              Build Something Useful
+              Episodes 24–25
             </h2>
             <span className="text-xs font-mono text-emerald-700 font-semibold tabular-nums">
-              {oneHourCount}/24 1-HR · {youtubeCount} YT
+              {oneHourCount}/{totalEpisodes} 1-HR · {youtubeCount} YT
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-500 leading-relaxed">
-            All 24 lessons in 1080p HD with 60+ minute deep-dive masters ready
-            to play, download, or embed on YouTube.
+            Both episodes (24–25) bundled as full 1-hour+ HD dual-host masters
+            ready to play or download.
           </p>
 
-          {/* Search across all 24 lessons */}
+          {/* Search across Episodes 24-25 */}
           <div className="mt-3 relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search all 24 training videos…"
+              placeholder="Search Episodes 24–25…"
               className="w-full pl-8 pr-3 py-1.5 text-xs bg-[#F8F9FB] border border-slate-200 rounded-md text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-slate-400"
             />
           </div>
 
-          {/* All (24) + 4 Chapter Filters */}
-          {!searchQuery.trim() && (
+          {/* All + Chapter Filters */}
+          {!searchQuery.trim() && TRAINING_CHAPTERS.length > 1 && (
             <div className="mt-3 flex flex-wrap gap-1.5">
               <button
                 type="button"
@@ -1002,7 +1067,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                     : "bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900"
                 }`}
               >
-                All (24)
+                All ({totalEpisodes})
               </button>
               {TRAINING_CHAPTERS.map((ch) => {
                 const isAct = chapterFilter === ch.id;
@@ -1117,18 +1182,26 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                                   </>
                                 );
                               }
+                              if (lesson.prebuiltReady) {
+                                return (
+                                  <>
+                                    <span className="text-[10px] font-mono font-bold text-[#C2410C]">
+                                      1HR+
+                                    </span>
+                                    <span className="text-slate-800 font-semibold">
+                                      {formatTimecode(
+                                        lesson.prebuiltDurationSec ?? 3600
+                                      )}
+                                    </span>
+                                  </>
+                                );
+                              }
                               return (
                                 <>
                                   {isHdReady ? (
                                     <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                                   ) : null}
-                                  <span>
-                                    {formatTimecode(
-                                      customByLesson[lesson.id]?.audioDurationSec ??
-                                        lesson.prebuiltDurationSec ??
-                                        75
-                                    )}
-                                  </span>
+                                  <span>On-Demand</span>
                                 </>
                               );
                             })()}
@@ -1157,7 +1230,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
           <div className="min-w-0">
             <div className="text-xs font-mono text-slate-500 uppercase tracking-wide">
               Roseram Training · Episode {String(activeLesson.number).padStart(2, "0")}{" "}
-              of 24 · {activeLesson.chapterTitle}
+              of 25 · {activeLesson.chapterTitle}
             </div>
             <h1 className="mt-1 text-2xl sm:text-[26px] font-bold tracking-tight text-slate-900 text-balance">
               {activeLesson.title}
@@ -1186,6 +1259,20 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
 
           {/* Stage Mode Switcher */}
           <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg shrink-0 self-start xl:self-end">
+            {hasMasterVideo && (
+              <button
+                type="button"
+                onClick={() => setStageMode("master")}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+                  stageMode === "master"
+                    ? "bg-white text-slate-900 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Film className="w-3.5 h-3.5 text-[#C2410C]" />
+                <span>1080p Studio Master</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setStageMode("deep-dive")}
@@ -1287,12 +1374,20 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                 <>
                   <video
                     key={activeLocalDeepDive.streamUrl}
-                    src={activeLocalDeepDive.streamUrl}
                     controls
                     playsInline
                     preload="metadata"
                     className="w-full aspect-video bg-[#070B12] block"
-                  />
+                  >
+                    <source
+                      src={activeLocalDeepDive.streamUrl}
+                      type={
+                        activeLocalDeepDive.filename.endsWith(".webm")
+                          ? "video/webm"
+                          : "video/mp4"
+                      }
+                    />
+                  </video>
                   <div className="px-4 py-3 bg-[#0B111C] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
                     <div className="font-mono tabular-nums">
                       1-Hour Full HD Master · 1920×1080 ·{" "}
@@ -1316,7 +1411,13 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                         ) : (
                           <>
                             <Download className="w-3.5 h-3.5" />
-                            <span>Download 1-Hour Master (.MP4)</span>
+                            <span>
+                              Download 1-Hour Master (
+                              {activeLocalDeepDive.filename.endsWith(".webm")
+                                ? ".WebM"
+                                : ".MP4"}
+                              )
+                            </span>
                           </>
                         )}
                       </button>
@@ -1397,7 +1498,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                         className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white text-sm font-semibold transition-colors cursor-pointer"
                       >
                         <Film className="w-4 h-4" />
-                        <span>Rebuild 1-Hour 1080p Master (60+ Min)</span>
+                        <span>Build 1-Hour 1080p Studio Master</span>
                       </button>
                       <button
                         type="button"
@@ -1414,13 +1515,35 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
           ) : stageMode === "master" && hasMasterVideo ? (
             <div className="rounded-xl overflow-hidden border border-slate-200 bg-[#070B12]">
               <video
-                key={activeMasterVideoUrl}
+                key={`${activeMasterVideoUrl}-${videoReloadNonce}`}
                 src={activeMasterVideoUrl}
                 controls
                 playsInline
                 preload="metadata"
+                poster={activeLesson.posterUrl}
+                onCanPlay={() => setVideoPlaybackError(null)}
+                onError={() =>
+                  setVideoPlaybackError(
+                    "Could not load this episode video stream. Click Retry to reload."
+                  )
+                }
                 className="w-full aspect-video bg-[#070B12] block"
               />
+              {videoPlaybackError && (
+                <div className="px-4 py-2.5 bg-red-950/80 border-t border-red-900/70 flex items-center justify-between gap-3 text-xs text-red-100">
+                  <span>{videoPlaybackError}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setVideoPlaybackError(null);
+                      setVideoReloadNonce((n) => n + 1);
+                    }}
+                    className="px-2.5 py-1 rounded bg-red-800 hover:bg-red-700 text-white font-semibold cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               <div className="px-4 py-3 bg-[#0B111C] border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-300">
                 <div className="font-mono tabular-nums">
                   {customState?.renderedVideoFilename
@@ -1586,7 +1709,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                       <span className="text-emerald-600 font-mono">✓</span>
                       <span>
                         Zero monotone boilerplate — crisp, high-retention lessons
-                        tailored to each of the 24 Roseram episodes
+                        tailored to Episodes 24–25
                       </span>
                     </li>
                   </ul>
@@ -1718,8 +1841,11 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                       <>
                         <Download className="w-3.5 h-3.5" />
                         <span>
-                          Download 1-Hour .MP4 (
-                          {formatFileSize(activeLocalDeepDive.sizeBytes)})
+                          Download 1-Hour{" "}
+                          {activeLocalDeepDive.filename.endsWith(".webm")
+                            ? ".WebM"
+                            : ".MP4"}{" "}
+                          ({formatFileSize(activeLocalDeepDive.sizeBytes)})
                         </span>
                       </>
                     )}
@@ -1745,7 +1871,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-600 px-2.5 py-1.5 rounded-md bg-white border border-slate-200 tabular-nums">
                     <HardDrive className="w-3.5 h-3.5 text-slate-400" />
                     <span>
-                      Local 1-hr library: {localDeepDives.length}/24 (
+                      Local 1-hr library: {localDeepDives.length}/{totalEpisodes} (
                       {formatFileSize(totalLocalDeepDiveBytes)})
                     </span>
                   </span>
@@ -1788,7 +1914,7 @@ export const TrainingStudio: React.FC<TrainingStudioProps> = ({
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Switch visual themes, swap studio voices, edit copy, or
-                    re-render any of the 24 training lessons.
+                    re-render Episodes 24–25.
                   </p>
                 </div>
 

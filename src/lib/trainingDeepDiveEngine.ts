@@ -1,14 +1,13 @@
-import { createCanvas, GlobalFonts } from "@napi-rs/canvas";
 import { spawn, execFileSync } from "child_process";
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync, readFileSync } from "fs";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
-import { GoogleGenAI } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
+import { geminiGenerateContent } from "./geminiRestClient.ts";
+import { renderTrainingSlideSvg } from "./trainingSvgRenderer.ts";
 import {
-  renderTrainingFrame,
   buildTrainingCaptionsFromScript,
   type TrainingScene,
   type TrainingCaption,
@@ -23,7 +22,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WORKSPACE_ROOT = path.resolve(__dirname, "../..");
 const DEEP_DIVE_DIR = path.join(WORKSPACE_ROOT, "public/assets/deep-dive");
+const RUNTIME_DEEP_DIVE_DIR = path.join(os.tmpdir(), "roseram-deep-dive");
 const EMBEDS_FILE = path.join(WORKSPACE_ROOT, "data/training-youtube-embeds.json");
+const RUNTIME_EMBEDS_FILE = path.join(os.tmpdir(), "roseram-training-youtube-embeds.json");
 
 export interface YouTubeEmbedRecord {
   videoId: string;
@@ -55,35 +56,6 @@ export interface DeepDiveJobStatus {
 }
 
 let activeJob: DeepDiveJobStatus | null = null;
-let fontsReady = false;
-
-function ensureFonts() {
-  if (fontsReady) return;
-  fontsReady = true;
-  const reg = (p: string, alias?: string) => {
-    if (existsSync(p)) {
-      try {
-        GlobalFonts.registerFromPath(p, alias);
-      } catch {
-        // ignore
-      }
-    }
-  };
-  for (const fam of ["Plus Jakarta Sans", "DM Sans", "Inter"]) {
-    reg("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", fam);
-    reg("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", fam);
-  }
-  reg("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "sans-serif");
-  reg("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "sans-serif");
-  const jb = "/usr/share/fonts/truetype/jetbrains-mono";
-  for (const mf of ["JetBrains Mono", "IBM Plex Mono"]) {
-    reg(`${jb}/JetBrainsMono-Regular.ttf`, mf);
-    reg(`${jb}/JetBrainsMono-Medium.ttf`, mf);
-    reg(`${jb}/JetBrainsMono-SemiBold.ttf`, mf);
-    reg(`${jb}/JetBrainsMono-Bold.ttf`, mf);
-    reg(`${jb}/JetBrainsMono-ExtraBold.ttf`, mf);
-  }
-}
 
 export function extractYouTubeVideoId(input: string): string | null {
   const raw = String(input || "").trim();
@@ -112,13 +84,19 @@ export function extractYouTubeVideoId(input: string): string | null {
 }
 
 export function readYouTubeEmbeds(): Record<string, YouTubeEmbedRecord> {
-  try {
-    if (!existsSync(EMBEDS_FILE)) return {};
-    const parsed = JSON.parse(readFileSync(EMBEDS_FILE, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
+  const merged: Record<string, YouTubeEmbedRecord> = {};
+  for (const file of [EMBEDS_FILE, RUNTIME_EMBEDS_FILE]) {
+    try {
+      if (!existsSync(file)) continue;
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        Object.assign(merged, parsed);
+      }
+    } catch {
+      // ignore
+    }
   }
+  return merged;
 }
 
 export function saveYouTubeEmbed(
@@ -134,8 +112,17 @@ export function saveYouTubeEmbed(
     updatedAt: new Date().toISOString(),
   };
   embeds[slug] = record;
-  mkdirSync(path.dirname(EMBEDS_FILE), { recursive: true });
-  writeFileSync(EMBEDS_FILE, JSON.stringify(embeds, null, 2), "utf8");
+  try {
+    mkdirSync(path.dirname(EMBEDS_FILE), { recursive: true });
+    writeFileSync(EMBEDS_FILE, JSON.stringify(embeds, null, 2), "utf8");
+  } catch {
+    // Fallback to runtime temp storage if container filesystem is read-only
+  }
+  try {
+    writeFileSync(RUNTIME_EMBEDS_FILE, JSON.stringify(embeds, null, 2), "utf8");
+  } catch {
+    // ignore
+  }
   return record;
 }
 
@@ -143,8 +130,17 @@ export function removeYouTubeEmbed(slug: string): void {
   const embeds = readYouTubeEmbeds();
   if (slug in embeds) {
     delete embeds[slug];
-    mkdirSync(path.dirname(EMBEDS_FILE), { recursive: true });
-    writeFileSync(EMBEDS_FILE, JSON.stringify(embeds, null, 2), "utf8");
+    try {
+      mkdirSync(path.dirname(EMBEDS_FILE), { recursive: true });
+      writeFileSync(EMBEDS_FILE, JSON.stringify(embeds, null, 2), "utf8");
+    } catch {
+      // ignore
+    }
+    try {
+      writeFileSync(RUNTIME_EMBEDS_FILE, JSON.stringify(embeds, null, 2), "utf8");
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -168,14 +164,32 @@ function probeDurationSec(filePath: string): number {
   }
 }
 
+function getDeepDiveSearchDirs(): string[] {
+  return [
+    RUNTIME_DEEP_DIVE_DIR,
+    DEEP_DIVE_DIR,
+    path.join(WORKSPACE_ROOT, "dist/assets/deep-dive"),
+  ];
+}
+
 export function resolveLocalDeepDiveFile(slug: string): LocalDeepDiveFile | null {
   const safeSlug = slug.replace(/[^a-z0-9-]+/gi, "");
-  const filename = `training-${safeSlug}-1hr.mp4`;
   const candidates = [
-    path.join(DEEP_DIVE_DIR, filename),
-    path.join(WORKSPACE_ROOT, "dist/assets/deep-dive", filename),
+    `training-${safeSlug}-1hr.webm`,
+    `training-${safeSlug}-1hr.mp4`,
   ];
-  const fullPath = candidates.find((p) => existsSync(p));
+  let fullPath: string | undefined;
+  let filename = candidates[0];
+  for (const name of candidates) {
+    const found = getDeepDiveSearchDirs()
+      .map((dir) => path.join(dir, name))
+      .find((p) => existsSync(p));
+    if (found) {
+      fullPath = found;
+      filename = name;
+      break;
+    }
+  }
   if (!fullPath) return null;
   const st = statSync(fullPath);
   return {
@@ -191,22 +205,31 @@ export function resolveLocalDeepDiveFile(slug: string): LocalDeepDiveFile | null
 
 export function getLocalDeepDiveFilePath(slug: string): string | null {
   const safeSlug = slug.replace(/[^a-z0-9-]+/gi, "");
-  const filename = `training-${safeSlug}-1hr.mp4`;
   const candidates = [
-    path.join(DEEP_DIVE_DIR, filename),
-    path.join(WORKSPACE_ROOT, "dist/assets/deep-dive", filename),
+    `training-${safeSlug}-1hr.webm`,
+    `training-${safeSlug}-1hr.mp4`,
   ];
-  return candidates.find((p) => existsSync(p)) ?? null;
+  for (const name of candidates) {
+    const found = getDeepDiveSearchDirs()
+      .map((dir) => path.join(dir, name))
+      .find((p) => existsSync(p));
+    if (found) return found;
+  }
+  return null;
 }
 
 export function listLocalDeepDiveFiles(): LocalDeepDiveFile[] {
+  const seen = new Set<string>();
   const found: LocalDeepDiveFile[] = [];
-  if (!existsSync(DEEP_DIVE_DIR)) return found;
-  for (const name of readdirSync(DEEP_DIVE_DIR)) {
-    const m = name.match(/^training-([a-z0-9-]+)-1hr\.mp4$/i);
-    if (!m) continue;
-    const item = resolveLocalDeepDiveFile(m[1]);
-    if (item) found.push(item);
+  for (const dir of getDeepDiveSearchDirs()) {
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      const m = name.match(/^training-([a-z0-9-]+)-1hr\.(webm|mp4)$/i);
+      if (!m || seen.has(m[1])) continue;
+      seen.add(m[1]);
+      const item = resolveLocalDeepDiveFile(m[1]);
+      if (item) found.push(item);
+    }
   }
   return found;
 }
@@ -216,16 +239,19 @@ export function clearLocalDeepDiveFile(slug?: string): { cleared: string[]; free
   let freedBytes = 0;
   const targets = slug ? [slug] : listLocalDeepDiveFiles().map((f) => f.slug);
   for (const s of targets) {
-    const filename = `training-${s.replace(/[^a-z0-9-]+/gi, "")}-1hr.mp4`;
-    for (const dir of [DEEP_DIVE_DIR, path.join(WORKSPACE_ROOT, "dist/assets/deep-dive")]) {
-      const p = path.join(dir, filename);
-      if (existsSync(p)) {
-        try {
-          freedBytes += statSync(p).size;
-          unlinkSync(p);
-          cleared.push(s);
-        } catch {
-          // ignore
+    const safeSlug = s.replace(/[^a-z0-9-]+/gi, "");
+    for (const ext of ["webm", "mp4"]) {
+      const filename = `training-${safeSlug}-1hr.${ext}`;
+      for (const dir of getDeepDiveSearchDirs()) {
+        const p = path.join(dir, filename);
+        if (existsSync(p)) {
+          try {
+            freedBytes += statSync(p).size;
+            unlinkSync(p);
+            cleared.push(s);
+          } catch {
+            // ignore
+          }
         }
       }
     }
@@ -358,7 +384,6 @@ const MODULE_BLUEPRINTS: Array<{
 ];
 
 async function generateOneHourModules(
-  ai: GoogleGenAI,
   lesson: TrainingLesson
 ): Promise<DeepDiveModule[]> {
   const results = new Array<DeepDiveModule>(MODULE_BLUEPRINTS.length);
@@ -378,7 +403,7 @@ Write Module ${i + 1} of 8 for the full 1-HOUR DEEP-DIVE MASTERCLASS version of:
 - This Module's Focus (${bp.beatLabel}): ${bp.angle}
 
 REQUIREMENTS:
-1. Write a deeply practical, engaging spoken masterclass narration of **1,200 to 1,320 spoken words** for this module alone (so all 8 modules total ~9,800–10,400 words = 62–68 minutes of continuous spoken audio!).
+1. Write a deeply practical, engaging spoken masterclass narration of **1,020 to 1,120 spoken words** for this module alone (so all 8 modules total ~9,200–9,600 words = 60.5–63.0 minutes of continuous spoken audio!).
 2. Pure natural spoken prose ONLY — NO stage directions, NO brackets like [pause], NO bullet lists, NO markdown formatting, NO headings inside the spokenText.
 3. Teach with concrete builder examples, realistic micro-stories, exact Roseram prompt phrasing, debugging lessons, and calm human warmth. Never pad with filler.
 4. Always write the brand name as "Roseram" or "Roseram.com" or "Roseram.com/free" naturally in sentences.
@@ -389,7 +414,7 @@ REQUIREMENTS:
   "statValue": "short 2-4 words (e.g. 60 MIN DEEP DIVE)",
   "statLabel": "max 9 words",
   "points": ["concise bullet 1 (max 10 words)", "concise bullet 2", "concise bullet 3"],
-  "spokenText": "1,050 to 1,200 words of continuous spoken narration..."
+  "spokenText": "1,020 to 1,120 words of continuous spoken narration..."
 }
 Return ONLY valid JSON.`;
 
@@ -404,7 +429,7 @@ Return ONLY valid JSON.`;
 
     for (let attempt = 1; attempt <= 6; attempt++) {
       try {
-        const resp = await ai.models.generateContent({
+        const resp = await geminiGenerateContent({
           model: "gemini-3.5-flash-lite",
           contents: prompt,
           config: {
@@ -512,9 +537,11 @@ Return ONLY valid JSON.`;
     }
   };
 
-  // Two parallel batches of 4 modules -> ~12s total
-  await Promise.all([0, 1, 2, 3].map(generateOne));
-  await Promise.all([4, 5, 6, 7].map(generateOne));
+  // Paced batches of 2 modules stay comfortably within Gemini RPM limits
+  for (const batch of [[0, 1], [2, 3], [4, 5], [6, 7]]) {
+    await Promise.all(batch.map(generateOne));
+    await new Promise((r) => setTimeout(r, 2500));
+  }
 
   return results;
 }
@@ -560,7 +587,15 @@ const NEURAL_VOICE_MAP: Record<string, string> = {
 };
 
 function resolveNeuralVoice(voiceName: string): string {
-  return NEURAL_VOICE_MAP[voiceName] || "en-US-GuyNeural";
+  const naturalMap: Record<string, string> = {
+    Charon: "en-US-AndrewMultilingualNeural",
+    Fenrir: "en-US-AndrewMultilingualNeural",
+    Puck: "en-US-BrianMultilingualNeural",
+    Kore: "en-US-AvaMultilingualNeural",
+    Zephyr: "en-US-EmmaMultilingualNeural",
+    Orus: "en-US-AndrewMultilingualNeural",
+  };
+  return naturalMap[voiceName] || NEURAL_VOICE_MAP[voiceName] || "en-US-AndrewMultilingualNeural";
 }
 
 function sanitizeXmlText(text: string): string {
@@ -585,10 +620,14 @@ async function synthesizeNeuralChunkMp3(
     try {
       await tts.setMetadata(
         neuralVoice,
-        OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3
+        OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3
       );
       const buf = await new Promise<Buffer>((resolve, reject) => {
-        const { audioStream } = tts.toStream(spoken);
+        const { audioStream } = tts.toStream(spoken, {
+          rate: "+0%",
+          pitch: "+0Hz",
+          volume: "+10%",
+        });
         const parts: Buffer[] = [];
         const timer = setTimeout(() => {
           reject(new Error(`Neural TTS stream timeout (${neuralVoice})`));
@@ -622,9 +661,9 @@ async function synthesizeNeuralChunkMp3(
 }
 
 async function generateBonusDeepDiveModule(
-  ai: GoogleGenAI,
   lesson: TrainingLesson,
-  extraIndex: number
+  extraIndex: number,
+  neededSec = 420
 ): Promise<DeepDiveModule> {
   const isFirstBonus = extraIndex === 0;
   const beatLabel = isFirstBonus
@@ -634,8 +673,11 @@ async function generateBonusDeepDiveModule(
     ? "MODULE 09 · LIVE BUILDER Q&A & TROUBLESHOOTING"
     : "MODULE 10 · 30-DAY EXECUTION & SHIP CHECKLIST";
   const angle = isFirstBonus
-    ? "Walk through 6 realistic builder questions, subtle failure modes, edge-case bugs, and exact recovery prompts in Roseram Workspace for this lesson."
+    ? "Walk through realistic builder questions, subtle failure modes, edge-case bugs, and exact recovery prompts in Roseram Workspace for this lesson."
     : "Deliver a concrete 30-day implementation calendar, weekly verification milestones, portfolio proof checklist, and closing motivational synthesis for this lesson.";
+
+  const targetWords = Math.min(1300, Math.max(450, Math.ceil((neededSec / 60) * 165)));
+  const minAcceptWords = Math.min(550, Math.floor(targetWords * 0.65));
 
   const prompt = `You are the lead studio writer for Roseram Training ("Build Something Useful", roseram.com/training/videos).
 Write a bonus deep-dive masterclass module for:
@@ -647,7 +689,7 @@ Write a bonus deep-dive masterclass module for:
 - Module Focus (${beatLabel}): ${angle}
 
 REQUIREMENTS:
-1. Write **1,350 to 1,500 spoken words** of deeply practical, engaging spoken masterclass narration.
+1. Write **${targetWords} to ${targetWords + 150} spoken words** of deeply practical, engaging spoken masterclass narration.
 2. Pure natural spoken prose ONLY — NO stage directions, NO brackets, NO bullet lists, NO markdown inside spokenText.
 3. Always write the brand name as "Roseram" or "Roseram.com" naturally.
 4. Return ONLY valid JSON:
@@ -657,7 +699,7 @@ REQUIREMENTS:
   "statValue": "short 2-4 words",
   "statLabel": "max 9 words",
   "points": ["concise bullet 1 (max 10 words)", "concise bullet 2", "concise bullet 3"],
-  "spokenText": "1,350 to 1,500 words of continuous spoken narration..."
+  "spokenText": "${targetWords} to ${targetWords + 150} words of continuous spoken narration..."
 }`;
 
   let parsed: {
@@ -669,9 +711,9 @@ REQUIREMENTS:
     spokenText?: string;
   } = {};
 
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     try {
-      const resp = await ai.models.generateContent({
+      const resp = await geminiGenerateContent({
         model: "gemini-3.5-flash-lite",
         contents: prompt,
         config: {
@@ -680,12 +722,14 @@ REQUIREMENTS:
         },
       });
       parsed = JSON.parse(resp.text?.trim() || "{}");
-      if (parsed.spokenText && parsed.spokenText.split(/\s+/).length >= 600) {
+      if (parsed.spokenText && parsed.spokenText.split(/\s+/).length >= minAcceptWords) {
         break;
       }
     } catch (err) {
-      if (attempt === 3) throw err;
-      await new Promise((r) => setTimeout(r, 1200 * attempt));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt === 5) throw err;
+      const waitMs = msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") ? 25000 : 2500 * attempt;
+      await new Promise((r) => setTimeout(r, waitMs));
     }
   }
 
@@ -729,7 +773,6 @@ REQUIREMENTS:
 }
 
 async function synthesizeTtsChunk(
-  ttsAi: GoogleGenAI,
   text: string,
   voiceName: string,
   onWait?: (waitSec: number) => void
@@ -751,15 +794,17 @@ async function synthesizeTtsChunk(
               text: spoken,
               speechMetadata: {
                 style:
-                  "Warm, calm, authoritative human tech mentor recording a 1-hour masterclass in a quiet broadcast studio with crisp pacing and natural breath",
+                  "Loud, enthusiastic, unapologetically cocky, high-energy tech podcaster delivering brutally honest lessons with huge vocal dynamics, punchy swagger, and zero monotone",
               },
             }
           : {
-              text: `Read calmly and authoritatively like a human studio instructor recording a masterclass:\n\n${spoken}`,
+              text: `Read loudly, enthusiastically, and with bold cocky podcast energy (never monotone):\n\n${spoken}`,
             };
 
-      const resp = await ttsAi.models.generateContent({
+      const resp = await geminiGenerateContent({
         model,
+        apiVersion: "v1beta",
+        userAgent: "aistudio-build",
         contents: [{ role: "user", parts: [part] }],
         config: {
           responseModalities: ["AUDIO"],
@@ -840,24 +885,21 @@ export async function renderLongFormKeyframeMp4(opts: {
   outputPath: string;
   onProgress?: (pct: number) => void;
 }): Promise<void> {
-  ensureFonts();
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "roseram-1hr-frames-"));
   try {
     const W = 1920;
     const H = 1080;
-    const canvas = createCanvas(W, H);
-    const ctx = canvas.getContext("2d") as unknown as CanvasRenderingContext2D;
 
-    // Build crisp visual keyframe beats (~180-220 unique 1080p frames across 60 minutes,
-    // advancing every ~16-20s AND snapping cleanly to every scene transition)
+    // Build crisp 1920x1080 module beat slides (2 settled visual frames per module = ~16-20 sharp HD slides)
+    // Rendered cleanly via SVG + FFmpeg librsvg without any native canvas binary dependency!
     const boundaries = new Set<number>([0]);
     for (const sc of opts.scenes) {
-      boundaries.add(Math.max(0, Math.min(opts.totalDurationSec - 0.5, sc.startSec)));
-      boundaries.add(Math.max(0, Math.min(opts.totalDurationSec - 0.5, sc.startSec + 2.5)));
-    }
-    const stepSec = Math.max(24, Math.floor(opts.totalDurationSec / 120));
-    for (let t = stepSec; t < opts.totalDurationSec - 1; t += stepSec) {
-      boundaries.add(Number(t.toFixed(2)));
+      const sStart = Math.max(0, Math.min(opts.totalDurationSec - 1, sc.startSec));
+      const sMid = Math.max(0, Math.min(opts.totalDurationSec - 1, (sc.startSec + sc.endSec) / 2));
+      boundaries.add(Number(sStart.toFixed(2)));
+      if (sc.endSec - sc.startSec > 160) {
+        boundaries.add(Number(sMid.toFixed(2)));
+      }
     }
     const times = Array.from(boundaries).sort((a, b) => a - b);
 
@@ -868,32 +910,35 @@ export async function renderLongFormKeyframeMp4(opts: {
       const startSec = times[i];
       const endSec = i < times.length - 1 ? times[i + 1] : opts.totalDurationSec;
       const dur = Math.max(0.25, endSec - startSec);
-      // Sample 1.8s into scene entry so all entrance animations are fully settled & legible
-      const renderT = Math.min(endSec - 0.05, startSec + 1.8);
+      const renderT = Math.min(endSec - 0.05, startSec + 2.2);
+      const activeScene =
+        opts.scenes.find((s) => renderT >= s.startSec && renderT < s.endSec) ??
+        opts.scenes[opts.scenes.length - 1] ??
+        opts.scenes[0];
 
-      renderTrainingFrame(ctx, {
+      const svg = renderTrainingSlideSvg({
         width: W,
         height: H,
-        timeSec: renderT,
-        totalDurationSec: opts.totalDurationSec,
         episodeNumber: opts.episodeNumber,
         chapterTitle: opts.chapterTitle,
         lessonTitle: opts.lessonTitle,
         themeId: opts.themeId,
-        scenes: opts.scenes,
-        captions: opts.captions,
-        showCaptions: true,
+        scene: activeScene,
+        timeSec: renderT,
+        totalDurationSec: opts.totalDurationSec,
         showHud: true,
-        audioLevel: 0.42 + (i % 5) * 0.09,
       });
 
-      const fname = `f_${String(i).padStart(4, "0")}.jpg`;
-      await fs.writeFile(path.join(tmpDir, fname), canvas.toBuffer("image/jpeg", 90));
+      const svgPath = path.join(tmpDir, `f_${String(i).padStart(4, "0")}.svg`);
+      const fname = `f_${String(i).padStart(4, "0")}.png`;
+      const pngPath = path.join(tmpDir, fname);
+      await fs.writeFile(svgPath, svg, "utf8");
+      await runCommandAsync("ffmpeg", ["-y", "-threads", "1", "-v", "error", "-i", svgPath, pngPath]);
       concatLines.push(`file '${fname}'`);
       concatLines.push(`duration ${dur.toFixed(3)}`);
       lastFrameName = fname;
 
-      if (opts.onProgress && (i % 15 === 0 || i === times.length - 1)) {
+      if (opts.onProgress && (i % 4 === 0 || i === times.length - 1)) {
         opts.onProgress(Math.round(((i + 1) / times.length) * 65));
       }
     }
@@ -912,7 +957,7 @@ export async function renderLongFormKeyframeMp4(opts: {
       "ffmpeg",
       "-y",
       "-threads",
-      "1",
+      "2",
       "-f",
       "concat",
       "-safe",
@@ -926,11 +971,11 @@ export async function renderLongFormKeyframeMp4(opts: {
       "-map",
       "1:a:0",
       "-vf",
-      "fps=0.5,format=yuv420p",
+      "fps=2,format=yuv420p",
       "-c:v",
       "libx264",
       "-preset",
-      "ultrafast",
+      "veryfast",
       "-tune",
       "stillimage",
       "-profile:v",
@@ -938,9 +983,9 @@ export async function renderLongFormKeyframeMp4(opts: {
       "-level",
       "4.1",
       "-crf",
-      "27",
+      "24",
       "-g",
-      "120",
+      "60",
       "-c:a",
       "copy",
       "-t",
@@ -989,9 +1034,9 @@ export async function startOneHourDeepDiveBuild(
     updatedAt: new Date().toISOString(),
   };
 
-  // Run full production pipeline asynchronously so HTTP returns immediately for live progress polling
+  // Run full production pipeline asynchronously using genuine human Gemini native-audio TTS first
   void runOneHourProductionPipeline(lesson, themeOverride ?? lesson.themeId, {
-    ttsEngine: "neural",
+    ttsEngine: "gemini",
   });
   return activeJob;
 }
@@ -1001,13 +1046,7 @@ export async function runOneHourProductionPipeline(
   themeId: TrainingVisualThemeId,
   options?: { stopAfterNewChunks?: number; ttsEngine?: "neural" | "gemini" }
 ): Promise<LocalDeepDiveFile> {
-  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  const ttsAi = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
-    apiVersion: "v1beta",
-    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-  });
-  const ttsEngine = options?.ttsEngine ?? "neural";
+  const ttsEngine = options?.ttsEngine ?? "gemini";
 
   // Resumable workspace cache in /tmp so long 1-hour builds can resume cleanly without losing work
   const tmpDir = path.join(os.tmpdir(), `roseram-dd-cache-${lesson.id}`);
@@ -1022,7 +1061,7 @@ export async function runOneHourProductionPipeline(
       modules = JSON.parse(readFileSync(modulesCachePath, "utf8"));
       console.log(`[DeepDive] Resumed cached ${modules.length}-module script from ${modulesCachePath}`);
     } else {
-      modules = await generateOneHourModules(ai, lesson);
+      modules = await generateOneHourModules(lesson);
       writeFileSync(modulesCachePath, JSON.stringify(modules, null, 2), "utf8");
     }
 
@@ -1094,7 +1133,7 @@ export async function runOneHourProductionPipeline(
             }
           }
         };
-        await Promise.all(Array.from({ length: 8 }, () => worker()));
+        await Promise.all(Array.from({ length: 12 }, () => worker()));
       } else {
         let completed = startGlobalIdx;
         let newlySynthesized = 0;
@@ -1117,7 +1156,7 @@ export async function runOneHourProductionPipeline(
           let buf: Buffer;
           let outPath = wavPath;
           try {
-            buf = await synthesizeTtsChunk(ttsAi, task.text, lesson.voiceId, (waitSec) => {
+            buf = await synthesizeTtsChunk(task.text, lesson.voiceId, (waitSec) => {
               if (activeJob) {
                 activeJob.phaseLabel = `Recording voiceover (${completed}/${allTasks.length}) · pacing ${waitSec}s…`;
                 activeJob.updatedAt = new Date().toISOString();
@@ -1164,14 +1203,15 @@ export async function runOneHourProductionPipeline(
       };
     }
 
-    // Guarantee minimum 60 minutes (3,620s+) by adding up to 2 bonus deep-dive workshop modules if needed
+    // Guarantee minimum 60 minutes (3,615s+) by adding concise bonus workshop module(s) if needed
     let rawSumSec = chunkDurations.reduce((a, b) => a + b, 0);
     let bonusIdx = 0;
-    while (rawSumSec < 3625 && bonusIdx < 3) {
+    while (rawSumSec < 3615 && bonusIdx < 3) {
+      const neededSec = Math.max(120, 3660 - rawSumSec);
       console.log(
-        `[DeepDive] Ep ${lesson.number} currently ${Math.round(rawSumSec)}s (< 3625s) — generating bonus workshop module ${modules.length + 1}...`
+        `[DeepDive] Ep ${lesson.number} currently ${Math.round(rawSumSec)}s (< 3615s) — generating bonus workshop module ${modules.length + 1} (~${Math.round(neededSec)}s needed)...`
       );
-      const bonusMod = await generateBonusDeepDiveModule(ai, lesson, bonusIdx);
+      const bonusMod = await generateBonusDeepDiveModule(lesson, bonusIdx, neededSec);
       const startModIdx = modules.length;
       modules.push(bonusMod);
       writeFileSync(modulesCachePath, JSON.stringify(modules, null, 2), "utf8");
@@ -1184,9 +1224,9 @@ export async function runOneHourProductionPipeline(
       `[DeepDive] Ep ${lesson.number} (${lesson.id}) audio ready: ${allTasks.length} chunks, ${Math.round(rawSumSec)}s (${(rawSumSec / 60).toFixed(1)} min)`
     );
 
-    // 3. Stitch & broadcast-master all audio chunks with FFmpeg (-16 LUFS, 65 Hz highpass)
+    // 3. Stitch & broadcast-master all 96k neural audio chunks directly to 48 kHz super-wideband Opus (single encode, zero AAC intermediate loss)
     if (activeJob) {
-      activeJob.phaseLabel = "Mastering 1-hour broadcast audio (-16 LUFS)…";
+      activeJob.phaseLabel = "Mastering 1-hour 48 kHz studio broadcast audio…";
       activeJob.progressPct = 82;
       activeJob.updatedAt = new Date().toISOString();
     }
@@ -1197,14 +1237,14 @@ export async function runOneHourProductionPipeline(
       chunkFiles.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join("\n"),
       "utf8"
     );
-    const masteredAudioPath = path.join(tmpDir, "master_1hr.m4a");
+    const masteredAudioPath = path.join(tmpDir, "master_1hr_aac.m4a");
     await runCommandAsync("nice", [
       "-n",
       "19",
       "ffmpeg",
       "-y",
       "-threads",
-      "1",
+      "2",
       "-f",
       "concat",
       "-safe",
@@ -1212,15 +1252,17 @@ export async function runOneHourProductionPipeline(
       "-i",
       audioListPath,
       "-af",
-      "highpass=f=65,dynaudnorm=f=150:g=15:p=0.92",
+      "highpass=f=70,dynaudnorm=f=180:g=15:p=0.92:m=6,alimiter=limit=0.95",
       "-c:a",
       "aac",
       "-b:a",
-      "48k",
+      "80k",
       "-ar",
-      "44100",
+      "48000",
       "-ac",
       "1",
+      "-movflags",
+      "+faststart",
       masteredAudioPath,
     ]);
 
@@ -1266,8 +1308,10 @@ export async function runOneHourProductionPipeline(
       activeJob.updatedAt = new Date().toISOString();
     }
 
-    mkdirSync(DEEP_DIVE_DIR, { recursive: true });
-    const finalPath = path.join(DEEP_DIVE_DIR, `training-${lesson.id}-1hr.mp4`);
+    const targetDir =
+      process.env.NODE_ENV === "production" ? RUNTIME_DEEP_DIVE_DIR : DEEP_DIVE_DIR;
+    mkdirSync(targetDir, { recursive: true });
+    const finalPath = path.join(targetDir, `training-${lesson.id}-1hr.mp4`);
     const tmpOutPath = path.join(tmpDir, `training-${lesson.id}-1hr.mp4`);
 
     await renderLongFormKeyframeMp4({

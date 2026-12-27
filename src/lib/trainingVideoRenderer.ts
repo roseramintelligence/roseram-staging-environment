@@ -16,7 +16,12 @@ export type TrainingVisualThemeId =
   | "studio-sand"
   | "midnight-plum"
   | "arctic-slate"
-  | "graphite-gold";
+  | "graphite-gold"
+  | "spark-navy"
+  | "neural-forest"
+  | "agentic-burgundy"
+  | "hyper-obsidian"
+  | "apex-sovereign";
 
 export interface VisualThemePalette {
   id: TrainingVisualThemeId;
@@ -227,6 +232,116 @@ export const TRAINING_VISUAL_THEMES: Record<
     captionBg: "rgba(12, 13, 16, 0.92)",
     captionInk: "#FEF3C7",
     hudRule: "rgba(245, 158, 11, 0.24)",
+    patternStyle: "gold-beams",
+  },
+  "spark-navy": {
+    id: "spark-navy",
+    label: "Spark · Midnight Navy & Silver",
+    isLight: false,
+    bgStart: "#081224",
+    bgMid: "#0F203D",
+    bgEnd: "#071020",
+    surface: "rgba(14, 29, 56, 0.90)",
+    surfaceAlt: "rgba(21, 41, 78, 0.86)",
+    surfaceBorder: "rgba(203, 213, 225, 0.30)",
+    inkPrimary: "#F8FAFC",
+    inkSecondary: "#CBD5E1",
+    inkMuted: "rgba(148, 163, 184, 0.86)",
+    accent: "#CBD5E1",
+    accentAlt: "#60A5FA",
+    positive: "#34D399",
+    negative: "#FB7185",
+    captionBg: "rgba(6, 14, 28, 0.93)",
+    captionInk: "#F8FAFC",
+    hudRule: "rgba(203, 213, 225, 0.22)",
+    patternStyle: "circuit-mesh",
+  },
+  "neural-forest": {
+    id: "neural-forest",
+    label: "Neural · Forest Green & Brass",
+    isLight: false,
+    bgStart: "#071812",
+    bgMid: "#0E2B21",
+    bgEnd: "#06150F",
+    surface: "rgba(12, 37, 28, 0.90)",
+    surfaceAlt: "rgba(18, 52, 40, 0.86)",
+    surfaceBorder: "rgba(212, 163, 89, 0.34)",
+    inkPrimary: "#FAF8F3",
+    inkSecondary: "#E5DEC9",
+    inkMuted: "rgba(212, 198, 168, 0.78)",
+    accent: "#D4A359",
+    accentAlt: "#34D399",
+    positive: "#34D399",
+    negative: "#F87171",
+    captionBg: "rgba(6, 20, 15, 0.93)",
+    captionInk: "#FAF8F3",
+    hudRule: "rgba(212, 163, 89, 0.24)",
+    patternStyle: "topo-waves",
+  },
+  "agentic-burgundy": {
+    id: "agentic-burgundy",
+    label: "Agentic · Deep Burgundy & Gold",
+    isLight: false,
+    bgStart: "#1F0810",
+    bgMid: "#360F1C",
+    bgEnd: "#1A060D",
+    surface: "rgba(46, 13, 24, 0.90)",
+    surfaceAlt: "rgba(64, 18, 34, 0.86)",
+    surfaceBorder: "rgba(226, 180, 92, 0.34)",
+    inkPrimary: "#FDF8F2",
+    inkSecondary: "#F3DEC8",
+    inkMuted: "rgba(235, 202, 164, 0.78)",
+    accent: "#E2B45C",
+    accentAlt: "#F59E0B",
+    positive: "#34D399",
+    negative: "#FB7185",
+    captionBg: "rgba(24, 6, 12, 0.93)",
+    captionInk: "#FDF8F2",
+    hudRule: "rgba(226, 180, 92, 0.24)",
+    patternStyle: "prism-grid",
+  },
+  "hyper-obsidian": {
+    id: "hyper-obsidian",
+    label: "Hyper · Matte Black & Gold Laurel",
+    isLight: false,
+    bgStart: "#09090B",
+    bgMid: "#141418",
+    bgEnd: "#08080A",
+    surface: "rgba(20, 20, 24, 0.92)",
+    surfaceAlt: "rgba(30, 30, 36, 0.88)",
+    surfaceBorder: "rgba(217, 167, 74, 0.36)",
+    inkPrimary: "#FAFAFA",
+    inkSecondary: "#E4E4E7",
+    inkMuted: "rgba(212, 188, 140, 0.78)",
+    accent: "#D9A74A",
+    accentAlt: "#FDE68A",
+    positive: "#34D399",
+    negative: "#FB7185",
+    captionBg: "rgba(8, 8, 10, 0.94)",
+    captionInk: "#FEF3C7",
+    hudRule: "rgba(217, 167, 74, 0.24)",
+    patternStyle: "gold-beams",
+  },
+  "apex-sovereign": {
+    id: "apex-sovereign",
+    label: "Apex · Obsidian, Ivory & Crown Gold",
+    isLight: false,
+    bgStart: "#100F0D",
+    bgMid: "#1D1A16",
+    bgEnd: "#0D0C0A",
+    surface: "rgba(28, 25, 20, 0.92)",
+    surfaceAlt: "rgba(42, 37, 29, 0.88)",
+    surfaceBorder: "rgba(229, 193, 105, 0.40)",
+    inkPrimary: "#FCF9F2",
+    inkSecondary: "#EFE6D4",
+    inkMuted: "rgba(225, 204, 158, 0.80)",
+    accent: "#E5C169",
+    accentAlt: "#F5EFE0",
+    positive: "#34D399",
+    negative: "#FB7185",
+    captionBg: "rgba(12, 11, 9, 0.94)",
+    captionInk: "#FCF9F2",
+    hudRule: "rgba(229, 193, 105, 0.28)",
     patternStyle: "gold-beams",
   },
 };
@@ -752,7 +867,7 @@ function drawTopHud(
   ctx.font = `700 ${17 * s}px "JetBrains Mono", monospace`;
   ctx.fillStyle = theme.inkPrimary;
   ctx.textBaseline = "middle";
-  const epTag = `ROSERAM TRAINING  ·  EP ${String(opts.episodeNumber).padStart(2, "0")}`;
+  const epTag = `ROSERAM TRAINING  ·  LESSON ${String(opts.episodeNumber).padStart(2, "0")}`;
   ctx.fillText(epTag, padX + 18 * s, topY + 15 * s);
   const tagW = ctx.measureText(epTag).width;
 
@@ -2359,10 +2474,35 @@ export function renderTrainingFrame(
   const theme = TRAINING_VISUAL_THEMES[opts.themeId ?? fallbackTheme];
   const accent = scene.accentColor || theme.accent;
 
-  // 1. Distinct Per-Episode Animated Backdrop
-  drawThemedAnimatedBackdrop(ctx, w, h, timeSec, theme, accent);
+  // 1. Distinct Per-Episode & Per-Scene Animated Backdrop (rotates geometry across scenes!)
+  const dynamicPatterns: VisualThemePalette["patternStyle"][] = [
+    "gold-beams",
+    "circuit-mesh",
+    "topo-waves",
+    "constellation",
+    "prism-grid",
+    "iso-cubes",
+    "terracotta-ribbons",
+    "swiss-lines",
+  ];
+  const rotatedPattern =
+    activeIdx === 0
+      ? theme.patternStyle
+      : dynamicPatterns[(opts.episodeNumber * 3 + activeIdx) % dynamicPatterns.length];
+  const dynamicTheme: VisualThemePalette = {
+    ...theme,
+    patternStyle: rotatedPattern,
+  };
+  drawThemedAnimatedBackdrop(ctx, w, h, timeSec, dynamicTheme, accent);
 
-  // 2. Active Motion Scene Layout
+  // 2. Active Motion Scene Layout with silky 0.42s entrance fade & subtle kinetic lift
+  const enterT = easeOutCubic(localT / 0.42);
+  const sceneRemaining = Math.max(0, scene.endSec - timeSec);
+  const exitAlpha = sceneRemaining < 0.25 ? clamp(sceneRemaining / 0.25, 0.15, 1) : 1;
+  ctx.save();
+  ctx.globalAlpha = enterT * exitAlpha;
+  ctx.translate(0, (1 - enterT) * (18 * (h / 1080)));
+
   switch (scene.layout) {
     case "title-kinetic":
       drawTitleKineticScene(
@@ -2372,28 +2512,28 @@ export function renderTrainingFrame(
         scene,
         localT,
         timeSec,
-        theme,
+        dynamicTheme,
         accent,
         opts.episodeNumber
       );
       break;
     case "before-after":
-      drawBeforeAfterScene(ctx, w, h, scene, localT, timeSec, theme, accent);
+      drawBeforeAfterScene(ctx, w, h, scene, localT, timeSec, dynamicTheme, accent);
       break;
     case "workspace-prompt":
-      drawWorkspacePromptScene(ctx, w, h, scene, localT, timeSec, theme, accent);
+      drawWorkspacePromptScene(ctx, w, h, scene, localT, timeSec, dynamicTheme, accent);
       break;
     case "concept-diagram":
-      drawConceptDiagramScene(ctx, w, h, scene, localT, timeSec, theme, accent);
+      drawConceptDiagramScene(ctx, w, h, scene, localT, timeSec, dynamicTheme, accent);
       break;
     case "checklist-steps":
-      drawChecklistStepsScene(ctx, w, h, scene, localT, theme, accent);
+      drawChecklistStepsScene(ctx, w, h, scene, localT, dynamicTheme, accent);
       break;
     case "metric-spotlight":
-      drawMetricSpotlightScene(ctx, w, h, scene, localT, theme, accent);
+      drawMetricSpotlightScene(ctx, w, h, scene, localT, dynamicTheme, accent);
       break;
     case "layer-stack":
-      drawLayerStackScene(ctx, w, h, scene, localT, timeSec, theme, accent);
+      drawLayerStackScene(ctx, w, h, scene, localT, timeSec, dynamicTheme, accent);
       break;
     case "practice-challenge":
       drawPracticeChallengeScene(
@@ -2403,21 +2543,35 @@ export function renderTrainingFrame(
         scene,
         localT,
         timeSec,
-        theme,
+        dynamicTheme,
         accent
       );
       break;
   }
+  ctx.restore();
+
+  // 2b. Subtle horizontal accent wipe pulse on scene transitions (first 0.5s of each beat)
+  if (localT < 0.5) {
+    const wipeP = easeOutCubic(localT / 0.5);
+    ctx.save();
+    ctx.globalAlpha = (1 - wipeP) * 0.55;
+    const grad = ctx.createLinearGradient(0, 0, w * wipeP, 0);
+    grad.addColorStop(0, "rgba(255,255,255,0)");
+    grad.addColorStop(1, accent);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w * wipeP, 5 * (h / 1080));
+    ctx.restore();
+  }
 
   // 3. Broadcast HUD + Audio-Reactive Waveform
   if (opts.showHud) {
-    drawTopHud(ctx, w, h, opts, activeIdx, theme, accent);
-    drawAudioWaveformStrip(ctx, w, h, timeSec, opts.audioLevel, theme, accent);
+    drawTopHud(ctx, w, h, opts, activeIdx, dynamicTheme, accent);
+    drawAudioWaveformStrip(ctx, w, h, timeSec, opts.audioLevel, dynamicTheme, accent);
   }
 
   // 4. Synced Captions
   if (opts.showCaptions && opts.captions.length > 0) {
-    drawBroadcastCaption(ctx, w, h, timeSec, opts.captions, theme);
+    drawBroadcastCaption(ctx, w, h, timeSec, opts.captions, dynamicTheme);
   }
 }
 
