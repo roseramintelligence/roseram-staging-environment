@@ -1,8 +1,8 @@
 import type {
   TrainingScene,
   TrainingVisualThemeId,
-} from "../lib/trainingVideoRenderer";
-import { EXPANDED_SUITE_SEEDS } from "./roseramSuiteExpansion";
+} from "../lib/trainingVideoRenderer.ts";
+import { EXPANDED_SUITE_SEEDS } from "./roseramSuiteExpansion.ts";
 
 export type SuiteTierId = "spark" | "neural" | "agentic" | "hyper" | "apex";
 
@@ -536,7 +536,7 @@ const BASE_ROSERAM_SUITE_EPISODES: SuiteEpisode[] = [
     prompt:
       "Build a 7-day action sprint to earn my first 5 honest commissions recommending Roseram Spark ($25, $18.75 eligible net commission). Include daily outreach, content topics, and transparent disclosure.",
     themeId: "spark-navy",
-    durationSec: 74,
+    durationSec: 3680,
     dialogue: [
       {
         speaker: "Marcus",
@@ -926,7 +926,7 @@ const BASE_ROSERAM_SUITE_EPISODES: SuiteEpisode[] = [
     prompt:
       "Design a repeatable weekly distribution system for Roseram Neural ($100, $75 net commission). Include 1 search pillar, 3 short-form clips, 1 owned newsletter issue, and conversion tracking.",
     themeId: "neural-forest",
-    durationSec: 72,
+    durationSec: 3720,
     dialogue: [
       {
         speaker: "Marcus",
@@ -1315,7 +1315,7 @@ const BASE_ROSERAM_SUITE_EPISODES: SuiteEpisode[] = [
     prompt:
       "Create a 3-step Post-Purchase Excellence & Onboarding Checklist for buyers entering Roseram Agentic ($500) so they get a fast win in 48 hours and naturally share referrals.",
     themeId: "agentic-burgundy",
-    durationSec: 77,
+    durationSec: 3740,
     dialogue: [
       {
         speaker: "Marcus",
@@ -1704,7 +1704,7 @@ const BASE_ROSERAM_SUITE_EPISODES: SuiteEpisode[] = [
     prompt:
       "Build a Roseram Hyper Unit Economics & Responsible Automation sheet for scaling $750 commissions. Include acquisition cost ceiling, margin targets, and strict human-in-the-loop guardrails.",
     themeId: "hyper-obsidian",
-    durationSec: 74,
+    durationSec: 3780,
     dialogue: [
       {
         speaker: "Marcus",
@@ -2093,7 +2093,7 @@ const BASE_ROSERAM_SUITE_EPISODES: SuiteEpisode[] = [
     prompt:
       "Turn my target monthly online income [$___] into a grounded 12-month Roseram Suite execution roadmap across Spark ($18.75), Neural ($75), Agentic ($375), Hyper ($750), and Apex ($2,250), including weekly personal development habits.",
     themeId: "apex-sovereign",
-    durationSec: 106,
+    durationSec: 3840,
     dialogue: [
       {
         speaker: "Marcus",

@@ -1,7 +1,7 @@
 import type {
   TrainingScene,
   TrainingVisualThemeId,
-} from "../lib/trainingVideoRenderer";
+} from "../lib/trainingVideoRenderer.ts";
 
 export type TrainingChapterId = "business" | "growth";
 export type TrainingVoiceId = "Charon" | "Kore" | "Zephyr" | "Fenrir";
@@ -139,7 +139,7 @@ export const ROSERAM_TRAINING_LESSONS: TrainingLesson[] = [
     legacySpecs: "720p · 12 fps · 92 kbps · 24 kHz mono robotic TTS",
     legacyIssues: DEFAULT_LEGACY_ISSUES,
     ...prebuiltMeta("partner-launch-checklist", "graphite-gold", "Fenrir", 3774, {
-      ready: true,
+      ready: false,
       posterUrl: "/assets/ep24-poster.jpg",
     }),
     upgradedScript: `Episode Twenty-Four — keep the ambition, ship the evidence.
@@ -274,7 +274,7 @@ Most importantly, write one person's name beside Live Verification so someone in
     legacySpecs: "720p · 12 fps · 92 kbps · 24 kHz mono robotic TTS",
     legacyIssues: DEFAULT_LEGACY_ISSUES,
     ...prebuiltMeta("scale-what-works", "emerald-atelier", "Fenrir", 3767, {
-      ready: true,
+      ready: false,
       posterUrl: "/assets/ep25-poster.jpg",
     }),
     upgradedScript: `Episode Twenty-Five — scale what works without losing your edge.

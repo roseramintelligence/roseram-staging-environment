@@ -2,7 +2,7 @@ import {
   ROSERAM_SUITE_TIERS,
   type SuiteEpisode,
   type SuiteTierId,
-} from "../data/roseramSuiteCatalog";
+} from "../data/roseramSuiteCatalog.ts";
 
 export type CinemaVfxId =
   | "rising-embers-volumetric"

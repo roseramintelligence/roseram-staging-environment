@@ -4,50 +4,85 @@ import {
   Pause,
   Download,
   Volume2,
+  VolumeX,
   ExternalLink,
   Copy,
   Check,
   Search,
   RefreshCw,
-  Mic,
-  Film,
   Sparkles,
   ArrowRight,
-  RotateCcw,
   SlidersHorizontal,
   Loader2,
   Trash2,
   X,
+  CloudUpload,
+  FolderOpen,
+  LogOut,
+  AlertTriangle,
 } from "lucide-react";
+import type { User } from "firebase/auth";
+import {
+  initGoogleDriveAuth,
+  signInWithGoogleDrive,
+  signOutGoogleDrive,
+  fetchDriveLibrary,
+  uploadLessonMasterToDrive,
+  deleteLessonFileFromDrive,
+  startDrivePublishQueue,
+  extractGoogleDriveFileId,
+  type DriveEmbedRecord,
+} from "../lib/googleDriveAuth";
+import publishedDriveEmbedsJson from "../data/publishedDriveEmbeds.json";
 import {
   ROSERAM_SUITE_TIERS,
   ROSERAM_SUITE_EPISODES,
   type SuiteTierId,
   type SuiteEpisode,
-  type SuiteDialogueTurn,
 } from "../data/roseramSuiteCatalog";
 import { SUITE_COVER_IMAGES } from "../lib/suiteCoverImages";
-import {
-  buildTrainingCaptionsFromScript,
-  type TrainingScene,
-  type TrainingSceneLayout,
-  type TrainingVisualThemeId,
-} from "../lib/trainingVideoRenderer";
-import { buildUniqueVisualStoryboard, type VisualLayoutId } from "../lib/suiteVisualDirector";
 import {
   VFX_HUMAN_LABELS,
   getPrimaryVfxForLesson,
   type UniversalCanvas2D,
 } from "../lib/cinemaMotionEngine";
 import {
-  DOC_SCENE_IMAGE_URLS,
   buildExplainerFilmStoryboard,
   renderExplainerFilmFrame,
   type DocAssetKey,
 } from "../lib/explainerFilmEngine";
 
+interface StudioChapterManifestItem {
+  index: number;
+  beatLabel: string;
+  title: string;
+  angle: string;
+  caseStudy: {
+    id: string;
+    operatorName: string;
+    city: string;
+    industry: string;
+    startingSituation: string;
+    breakthroughAction: string;
+    measurableResult: string;
+    statTag: string;
+  };
+  startSec: number;
+  durationSec: number;
+  cached: boolean;
+  audioUrl: string;
+  scriptUrl: string;
+}
+
+interface StudioChaptersManifest {
+  slug: string;
+  episodeNumber: number;
+  title: string;
+  totalDurationSec: number;
+  chapters: StudioChapterManifestItem[];
+}
+
 export type StudioView = "curriculum" | "suite" | "income" | "archive";
-type StageMode = "video" | "canvas" | "studio";
 
 interface SuiteMasterRecord {
   slug: string;
@@ -66,13 +101,22 @@ interface SuiteMasterJobStatus {
   episodeNumber: number;
   tierName: string;
   lessonTitle: string;
-  status: "idle" | "scripting" | "synthesizing" | "rendering" | "done" | "error";
+  status:
+    | "idle"
+    | "scripting"
+    | "synthesizing"
+    | "rendering"
+    | "uploading"
+    | "done"
+    | "error";
   phaseLabel: string;
   progressPct: number;
   error?: string;
   durationSec?: number;
   sizeBytes?: number;
   updatedAt: string;
+  drivePublishMode?: boolean;
+  driveAuthExpired?: boolean;
 }
 
 interface SuiteMastersApiState {
@@ -83,31 +127,9 @@ interface SuiteMastersApiState {
   records: Record<string, SuiteMasterRecord>;
   activeJob: SuiteMasterJobStatus | null;
   queue: string[];
+  driveEmbeds?: Record<string, DriveEmbedRecord>;
+  driveHostedCount?: number;
 }
-
-interface CustomDualHostState {
-  audioUrl: string;
-  audioBase64: string;
-  durationSec: number;
-  hostAVoice: string;
-  hostBVoice: string;
-}
-
-const VOICE_OPTIONS = [
-  { id: "Fenrir", label: "Fenrir — Bold High-Conviction Founder" },
-  { id: "Puck", label: "Puck — Energetic Sharp Co-Host" },
-  { id: "Charon", label: "Charon — Deep Executive Strategist" },
-  { id: "Kore", label: "Kore — Crisp Editorial Authority" },
-  { id: "Zephyr", label: "Zephyr — Bright High-Energy Closer" },
-];
-
-const SUITE_THEME_OPTIONS: Array<{ id: TrainingVisualThemeId; label: string }> = [
-  { id: "spark-navy", label: "Spark · Midnight Navy & Silver" },
-  { id: "neural-forest", label: "Neural · Forest Green & Brass" },
-  { id: "agentic-burgundy", label: "Agentic · Deep Burgundy & Gold" },
-  { id: "hyper-obsidian", label: "Hyper · Matte Black & Gold Laurel" },
-  { id: "apex-sovereign", label: "Apex · Obsidian, Ivory & Crown Gold" },
-];
 
 function formatClock(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -158,50 +180,41 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string>(
     ROSERAM_SUITE_EPISODES[0].id
   );
-  const [stageMode, setStageMode] = useState<StageMode>("video");
   const [videoError, setVideoError] = useState<string | null>(null);
   const [videoNonce, setVideoNonce] = useState(0);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
-  // Dual-Host Studio state (editable dialogue, theme override, live synthesis)
-  const [dialogueByEp, setDialogueByEp] = useState<
-    Record<string, SuiteDialogueTurn[]>
-  >(() =>
-    Object.fromEntries(
-      ROSERAM_SUITE_EPISODES.map((ep) => [ep.id, ep.dialogue.map((d) => ({ ...d }))])
-    )
-  );
-  const [themeByEp, setThemeByEp] = useState<
-    Record<string, TrainingVisualThemeId>
-  >(() =>
-    Object.fromEntries(ROSERAM_SUITE_EPISODES.map((ep) => [ep.id, ep.themeId]))
-  );
-  const [hostAVoice, setHostAVoice] = useState("Fenrir");
-  const [hostBVoice, setHostBVoice] = useState("Puck");
-  const [customAudioByEp, setCustomAudioByEp] = useState<
-    Record<string, CustomDualHostState>
-  >({});
-  const [isSynthesizing, setIsSynthesizing] = useState(false);
-  const [isRenderingMp4, setIsRenderingMp4] = useState(false);
-  const [studioStatus, setStudioStatus] = useState<string | null>(null);
-  const [studioError, setStudioError] = useState<string | null>(null);
-
-  // 60-Minute Master Render Engine state (synced with /api/suite/masters/status)
+  // Server Master & Google Drive Sync State
   const [mastersState, setMastersState] = useState<SuiteMastersApiState | null>(null);
-  const [masterActionError, setMasterActionError] = useState<string | null>(null);
   const prevReadyCountRef = useRef<number>(0);
 
-  // Live 1080p 60 FPS Documentary & Animated Explainer Stage playback state
+  // Unified 1080p Production Stage & Seamless 60+ Minute 12-Chapter Voiceover State
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const canvasAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const docAssetsRef = useRef<Partial<Record<DocAssetKey, HTMLImageElement>>>({});
   const [assetsReadyTick, setAssetsReadyTick] = useState(0);
-  const [canvasPlaying, setCanvasPlaying] = useState(false);
-  const [canvasTime, setCanvasTime] = useState(0);
-  const canvasTimeRef = useRef(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isLoadingVoiceover, setIsLoadingVoiceover] = useState(false);
+  const [loadingChapterLabel, setLoadingChapterLabel] = useState<string>("Producing 60+ Min Studio Voiceover…");
+  const [voiceoverError, setVoiceoverError] = useState<string | null>(null);
+  const [chaptersManifest, setChaptersManifest] = useState<StudioChaptersManifest | null>(null);
+  const [activeChapterIdx, setActiveChapterIdx] = useState(0);
+  const activeChapterIdxRef = useRef(0);
+  const chapterBlobCacheRef = useRef<Record<string, { blobUrl: string; durationSec: number }>>({});
+  const chapterFetchPromisesRef = useRef<Record<string, Promise<{ blobUrl: string; durationSec: number }>>>({});
+  const [chapterDialogueMap, setChapterDialogueMap] = useState<
+    Record<string, Array<{ speaker: "Marcus" | "Devon"; text: string }>>
+  >({});
+  const [isMuted, setIsMuted] = useState(false);
+  const [playheadSec, setPlayheadSec] = useState(0);
+  const playheadRef = useRef(0);
+  const isPlayingRef = useRef(false);
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
 
-  // Income Modeler state (monthly sales per tier)
+  // Income Modeler State
   const [monthlySales, setMonthlySales] = useState<Record<SuiteTierId, number>>({
     spark: 20,
     neural: 12,
@@ -224,20 +237,429 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
     );
   }, [activeEpisode.tierId]);
 
+  // Google Drive Auth & Hosting State (strict in-memory token, never in storage)
+  const [driveUser, setDriveUser] = useState<User | null>(null);
+  const [driveToken, setDriveToken] = useState<string | null>(null);
+  const [isCheckingDriveAuth, setIsCheckingDriveAuth] = useState(true);
+  const [isDriveSigningIn, setIsDriveSigningIn] = useState(false);
+  const [isSyncingDrive, setIsSyncingDrive] = useState(false);
+  const [driveFolderUrl, setDriveFolderUrl] = useState<string | null>(null);
+  const [driveEmbeds, setDriveEmbeds] = useState<Record<string, DriveEmbedRecord>>(
+    () => ({ ...(publishedDriveEmbedsJson as Record<string, DriveEmbedRecord>) })
+  );
+  const [driveNotice, setDriveNotice] = useState<string | null>(null);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [uploadingDriveSlug, setUploadingDriveSlug] = useState<string | null>(null);
+  const [deletingDriveFileId, setDeletingDriveFileId] = useState<string | null>(null);
+  const [clearLocalAfterDriveUpload, setClearLocalAfterDriveUpload] = useState(true);
+  const [showDriveDrawer, setShowDriveDrawer] = useState(false);
+  const [driveConfirmAction, setDriveConfirmAction] = useState<
+    | null
+    | {
+        kind: "upload";
+        slug: string;
+        episodeNumber: number;
+        lessonTitle: string;
+        sizeBytes: number;
+        overwriteFileId?: string;
+        existingFileName?: string;
+      }
+    | {
+        kind: "batch-publish";
+        slugs: string[];
+        label: string;
+      }
+    | {
+        kind: "delete";
+        slug: string;
+        episodeNumber: number;
+        fileId: string;
+        fileName: string;
+      }
+  >(null);
+
+  const [externalHostBaseUrl, setExternalHostBaseUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem("roseram_external_video_base_url") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [externalLessonUrls, setExternalLessonUrls] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem("roseram_external_video_urls_v1");
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  // Load published Drive embed registry on mount
+  useEffect(() => {
+    fetch("/api/drive/embeds")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.files && typeof data.files === "object") {
+          setDriveEmbeds((prev) => ({
+            ...prev,
+            ...(data.files as Record<string, DriveEmbedRecord>),
+          }));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const syncDriveLibrary = useCallback(async (token: string) => {
+    setIsSyncingDrive(true);
+    setDriveError(null);
+    try {
+      const lib = await fetchDriveLibrary(token);
+      setDriveFolderUrl(lib.folderUrl);
+      setDriveEmbeds((prev) => ({ ...prev, ...lib.files }));
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message === "AUTH_EXPIRED") {
+        setDriveToken(null);
+        setDriveError("Google Drive session expired. Please sign in with Google again.");
+      } else {
+        setDriveError(
+          err instanceof Error ? err.message : "Could not sync Google Drive folder."
+        );
+      }
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = initGoogleDriveAuth(
+      (signedInUser, accessToken) => {
+        setDriveUser(signedInUser);
+        setDriveToken(accessToken);
+        setIsCheckingDriveAuth(false);
+        void syncDriveLibrary(accessToken);
+      },
+      () => {
+        setDriveUser(null);
+        setDriveToken(null);
+        setIsCheckingDriveAuth(false);
+      }
+    );
+    return unsubscribe;
+  }, [syncDriveLibrary]);
+
+  const handleGoogleDriveSignIn = useCallback(async () => {
+    setIsDriveSigningIn(true);
+    setDriveError(null);
+    setDriveNotice(null);
+    try {
+      const res = await signInWithGoogleDrive();
+      setDriveUser(res.user);
+      setDriveToken(res.accessToken);
+      setDriveNotice(
+        `Connected Google Drive as ${res.user.email || res.user.displayName || "Google Account"}.`
+      );
+      await syncDriveLibrary(res.accessToken);
+    } catch (err: unknown) {
+      setDriveError(
+        err instanceof Error
+          ? err.message
+          : "Google sign-in was cancelled or blocked. Please allow pop-ups and try again."
+      );
+    } finally {
+      setIsDriveSigningIn(false);
+    }
+  }, [syncDriveLibrary]);
+
+  const handleGoogleDriveSignOut = useCallback(async () => {
+    await signOutGoogleDrive();
+    setDriveUser(null);
+    setDriveToken(null);
+    setDriveFolderUrl(null);
+    setDriveNotice("Signed out of Google Drive.");
+  }, []);
+
+  const executeConfirmedDriveAction = useCallback(async () => {
+    if (!driveConfirmAction || !driveToken) return;
+    const action = driveConfirmAction;
+    setDriveConfirmAction(null);
+    setDriveError(null);
+    setDriveNotice(null);
+
+    if (action.kind === "batch-publish") {
+      try {
+        const res = await startDrivePublishQueue({
+          slugs: action.slugs,
+          accessToken: driveToken,
+          clearLocalAfterUpload: clearLocalAfterDriveUpload,
+        });
+        if (res.state) {
+          const nextState = res.state as SuiteMastersApiState;
+          setMastersState(nextState);
+          if (nextState.driveEmbeds) {
+            setDriveEmbeds((prev) => ({ ...prev, ...nextState.driveEmbeds }));
+          }
+        }
+        setDriveNotice(
+          res.queuedCount > 0
+            ? `Started 1080p Google Drive production & embedding for ${res.queuedCount} lesson${res.queuedCount === 1 ? "" : "s"}.`
+            : "All selected lessons are already embedded from Google Drive."
+        );
+      } catch (err: unknown) {
+        if (err instanceof Error && err.message === "AUTH_EXPIRED") {
+          setDriveToken(null);
+          setDriveError("Google Drive session expired. Please sign in with Google again.");
+        } else {
+          setDriveError(
+            err instanceof Error
+              ? err.message
+              : "Could not start Google Drive publish pipeline."
+          );
+        }
+      }
+      return;
+    }
+
+    if (action.kind === "upload") {
+      setUploadingDriveSlug(action.slug);
+      try {
+        const res = await uploadLessonMasterToDrive({
+          slug: action.slug,
+          accessToken: driveToken,
+          overwriteFileId: action.overwriteFileId,
+          clearLocalAfterUpload: clearLocalAfterDriveUpload,
+        });
+        setDriveEmbeds((prev) => ({ ...prev, [action.slug]: res.record }));
+        setDriveFolderUrl(res.folderUrl);
+        setDriveNotice(
+          `Uploaded Lesson ${String(action.episodeNumber).padStart(2, "0")} to Google Drive and embedded it.`
+        );
+      } catch (err: unknown) {
+        if (err instanceof Error && err.message === "AUTH_EXPIRED") {
+          setDriveToken(null);
+          setDriveError("Google Drive session expired. Please sign in with Google again.");
+        } else {
+          setDriveError(
+            err instanceof Error ? err.message : "Could not upload video to Google Drive."
+          );
+        }
+      } finally {
+        setUploadingDriveSlug(null);
+      }
+      return;
+    }
+
+    if (action.kind === "delete") {
+      setDeletingDriveFileId(action.fileId);
+      try {
+        await deleteLessonFileFromDrive({
+          fileId: action.fileId,
+          slug: action.slug,
+          accessToken: driveToken,
+        });
+        setDriveEmbeds((prev) => {
+          const next = { ...prev };
+          delete next[action.slug];
+          return next;
+        });
+        setDriveNotice(`Removed "${action.fileName}" from Google Drive.`);
+      } catch (err: unknown) {
+        if (err instanceof Error && err.message === "AUTH_EXPIRED") {
+          setDriveToken(null);
+          setDriveError("Google Drive session expired. Please sign in with Google again.");
+        } else {
+          setDriveError(
+            err instanceof Error ? err.message : "Could not delete file from Google Drive."
+          );
+        }
+      } finally {
+        setDeletingDriveFileId(null);
+      }
+    }
+  }, [driveConfirmAction, driveToken, clearLocalAfterDriveUpload]);
+
+  const resolveExternalVideoUrl = useCallback(
+    (episodeId: string): string | null => {
+      const direct = (externalLessonUrls[episodeId] || "").trim();
+      if (/^https?:\/\//i.test(direct) && !extractGoogleDriveFileId(direct)) {
+        return direct;
+      }
+      const base = externalHostBaseUrl.trim().replace(/\/+$/, "");
+      if (/^https?:\/\//i.test(base)) {
+        return `${base}/suite-${episodeId}.mp4`;
+      }
+      return null;
+    },
+    [externalHostBaseUrl, externalLessonUrls]
+  );
+
+  const resolveDriveEmbed = useCallback(
+    (episodeId: string): DriveEmbedRecord | null => {
+      if (driveEmbeds[episodeId]) return driveEmbeds[episodeId];
+      const pasted = (externalLessonUrls[episodeId] || "").trim();
+      const pastedId = extractGoogleDriveFileId(pasted);
+      if (pastedId) {
+        const ep = ROSERAM_SUITE_EPISODES.find((e) => e.id === episodeId);
+        return {
+          slug: episodeId,
+          episodeNumber: ep?.number ?? 1,
+          fileId: pastedId,
+          name: `roseram-${episodeId}-1080p.mp4`,
+          sizeBytes: 0,
+          durationSec: ep?.durationSec ?? 3660,
+          embedUrl: `https://drive.google.com/file/d/${pastedId}/preview`,
+          viewUrl: `https://drive.google.com/file/d/${pastedId}/view`,
+          downloadUrl: `https://drive.google.com/uc?export=download&id=${pastedId}`,
+          uploadedAt: "",
+          resolution: "1920x1080",
+        };
+      }
+      return null;
+    },
+    [driveEmbeds, externalLessonUrls]
+  );
+
+  const saveExternalBaseUrl = useCallback((val: string) => {
+    setExternalHostBaseUrl(val);
+    try {
+      localStorage.setItem("roseram_external_video_base_url", val.trim());
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const saveExternalLessonUrl = useCallback((episodeId: string, val: string) => {
+    setExternalLessonUrls((prev) => {
+      const next = { ...prev };
+      if (val.trim()) next[episodeId] = val.trim();
+      else delete next[episodeId];
+      try {
+        localStorage.setItem("roseram_external_video_urls_v1", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    const driveId = extractGoogleDriveFileId(val);
+    if (driveId) {
+      fetch(`/api/drive/link/${episodeId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileId: driveId }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.files) {
+            setDriveEmbeds(data.files as Record<string, DriveEmbedRecord>);
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
+
   const activeMaster = mastersState?.records[activeEpisode.id] ?? null;
+  const activeDriveEmbed = resolveDriveEmbed(activeEpisode.id);
+  const activeExternalUrl = resolveExternalVideoUrl(activeEpisode.id);
+  const activePlayableVideoUrl = activeExternalUrl
+    ? activeExternalUrl
+    : activeMaster
+      ? `${activeEpisode.videoStreamUrl}?v=${videoNonce}`
+      : null;
+
+  const driveHostedCount = Object.keys(driveEmbeds).length;
+  const remainingUnpublishedSlugs = useMemo(
+    () =>
+      ROSERAM_SUITE_EPISODES.filter((ep) => !resolveDriveEmbed(ep.id)).map(
+        (ep) => ep.id
+      ),
+    [resolveDriveEmbed]
+  );
   const activeJob = mastersState?.activeJob ?? null;
   const isJobRunning = Boolean(
     activeJob &&
       (activeJob.status === "scripting" ||
         activeJob.status === "synthesizing" ||
-        activeJob.status === "rendering")
+        activeJob.status === "rendering" ||
+        activeJob.status === "uploading")
   );
-  const isCurrentEpisodeBuilding = Boolean(
-    isJobRunning && activeJob?.slug === activeEpisode.id
+
+  const requestDriveBatchPublish = useCallback(
+    async (slugs: string[], label: string) => {
+      const pending = slugs.filter((slug) => !resolveDriveEmbed(slug));
+      if (pending.length === 0) {
+        setDriveNotice("All selected lessons are already embedded from Google Drive.");
+        return;
+      }
+      if (!driveToken) {
+        setShowDriveDrawer(true);
+        setIsDriveSigningIn(true);
+        setDriveError(null);
+        try {
+          const res = await signInWithGoogleDrive();
+          setDriveUser(res.user);
+          setDriveToken(res.accessToken);
+          const lib = await fetchDriveLibrary(res.accessToken);
+          setDriveFolderUrl(lib.folderUrl);
+          setDriveEmbeds((prev) => ({ ...prev, ...lib.files }));
+          const stillPending = pending.filter(
+            (slug) => !lib.files[slug] && !resolveDriveEmbed(slug)
+          );
+          if (stillPending.length === 0) {
+            setDriveNotice("All lessons are already uploaded and embedded from Google Drive.");
+            return;
+          }
+          setDriveConfirmAction({
+            kind: "batch-publish",
+            slugs: stillPending,
+            label,
+          });
+        } catch (err: unknown) {
+          setDriveError(
+            err instanceof Error
+              ? err.message
+              : "Click Sign in with Google below to authorize Google Drive uploads."
+          );
+        } finally {
+          setIsDriveSigningIn(false);
+        }
+        return;
+      }
+      setDriveConfirmAction({
+        kind: "batch-publish",
+        slugs: pending,
+        label,
+      });
+    },
+    [driveToken, resolveDriveEmbed]
   );
-  const isCurrentEpisodeQueued = Boolean(
-    mastersState?.queue.includes(activeEpisode.id)
-  );
+
+  const handleReconnectAndResumeDrive = useCallback(async () => {
+    setIsDriveSigningIn(true);
+    setDriveError(null);
+    try {
+      const res = await signInWithGoogleDrive();
+      setDriveUser(res.user);
+      setDriveToken(res.accessToken);
+      await syncDriveLibrary(res.accessToken);
+      const pending = ROSERAM_SUITE_EPISODES.filter(
+        (ep) => !resolveDriveEmbed(ep.id)
+      ).map((ep) => ep.id);
+      if (pending.length > 0) {
+        setDriveConfirmAction({
+          kind: "batch-publish",
+          slugs: pending,
+          label: `Resume ${pending.length} Remaining Lessons`,
+        });
+      }
+    } catch (err: unknown) {
+      setDriveError(
+        err instanceof Error
+          ? err.message
+          : "Google sign-in was cancelled or blocked. Please try again."
+      );
+    } finally {
+      setIsDriveSigningIn(false);
+    }
+  }, [syncDriveLibrary, resolveDriveEmbed]);
 
   const fetchMastersStatus = useCallback(async () => {
     try {
@@ -245,12 +667,15 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
       if (!resp.ok) return;
       const data = (await resp.json()) as SuiteMastersApiState;
       setMastersState(data);
+      if (data.driveEmbeds && Object.keys(data.driveEmbeds).length > 0) {
+        setDriveEmbeds((prev) => ({ ...prev, ...data.driveEmbeds }));
+      }
       if (data.ready60MinCount > prevReadyCountRef.current) {
         setVideoNonce((n) => n + 1);
       }
       prevReadyCountRef.current = data.ready60MinCount;
     } catch {
-      // silent retry on next poll
+      // silent retry
     }
   }, []);
 
@@ -266,50 +691,6 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
     return () => window.clearInterval(timer);
   }, [isJobRunning, mastersState?.queue.length, fetchMastersStatus]);
 
-  const handleRender60MinMaster = useCallback(async (slug: string) => {
-    setMasterActionError(null);
-    try {
-      const resp = await fetch(`/api/suite/masters/build/${slug}`, {
-        method: "POST",
-      });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Could not start 60-min master build.");
-      if (data.state) setMastersState(data.state);
-    } catch (err: unknown) {
-      setMasterActionError(
-        err instanceof Error ? err.message : "Could not start 60-min master build."
-      );
-    }
-  }, []);
-
-  const handleQueueTier60Min = useCallback(
-    async (tierId: SuiteTierId | "all") => {
-      setMasterActionError(null);
-      const targets = ROSERAM_SUITE_EPISODES.filter((ep) => {
-        if (tierId !== "all" && ep.tierId !== tierId) return false;
-        const rec = mastersState?.records[ep.id];
-        return !rec || !rec.is60MinMaster;
-      }).map((ep) => ep.id);
-
-      if (targets.length === 0) return;
-      try {
-        const resp = await fetch("/api/suite/masters/queue", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ slugs: targets }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || "Could not queue tier renders.");
-        if (data.state) setMastersState(data.state);
-      } catch (err: unknown) {
-        setMasterActionError(
-          err instanceof Error ? err.message : "Could not queue tier renders."
-        );
-      }
-    },
-    [mastersState]
-  );
-
   const handleCancelQueue = useCallback(async () => {
     try {
       const resp = await fetch("/api/suite/masters/cancel", { method: "POST" });
@@ -320,72 +701,75 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
     }
   }, []);
 
-  const handleClearRuntimeCache = useCallback(async () => {
-    try {
-      const resp = await fetch("/api/suite/masters/cache/all", { method: "DELETE" });
-      const data = await resp.json();
-      if (data.state) setMastersState(data.state);
-    } catch {
-      // ignore
+  // Synchronized effective duration: ALWAYS full 60+ minute masterclass duration (3,660s–3,900s+)
+  const effectiveDuration = useMemo(() => {
+    if (activeDriveEmbed?.durationSec && activeDriveEmbed.durationSec >= 3540) {
+      return activeDriveEmbed.durationSec;
     }
-  }, []);
+    if (activeMaster?.durationSec && activeMaster.durationSec >= 3540) {
+      return activeMaster.durationSec;
+    }
+    if (chaptersManifest && chaptersManifest.slug === activeEpisode.id) {
+      return Math.max(3660, chaptersManifest.totalDurationSec);
+    }
+    return Math.max(3660, activeEpisode.durationSec);
+  }, [activeDriveEmbed, activeMaster, chaptersManifest, activeEpisode.id, activeEpisode.durationSec]);
 
-  const activeThemeId = themeByEp[activeEpisode.id] ?? activeEpisode.themeId;
-  const activeDialogue = dialogueByEp[activeEpisode.id] ?? activeEpisode.dialogue;
-  const customAudio = customAudioByEp[activeEpisode.id];
-  const effectiveDuration =
-    customAudio?.durationSec ??
-    activeMaster?.durationSec ??
-    activeEpisode.durationSec;
-
-  // Handle top-bar Download .MP4 action
+  // Handle top-bar Download .MP4 button
   const lastExportSignal = useRef(exportSignal);
   useEffect(() => {
     if (exportSignal !== lastExportSignal.current) {
       lastExportSignal.current = exportSignal;
-      if (activeMaster) {
+      const dlUrl =
+        activeDriveEmbed?.downloadUrl ??
+        activeExternalUrl ??
+        (activeMaster ? activeEpisode.videoDownloadUrl : null);
+      if (dlUrl) {
         triggerBrowserDownload(
-          activeEpisode.videoDownloadUrl,
-          `roseram-lesson${String(activeEpisode.number).padStart(2, "0")}-${activeEpisode.id}.mp4`
+          dlUrl,
+          `roseram-lesson${String(activeEpisode.number).padStart(2, "0")}-${activeEpisode.id}-1080p.mp4`
         );
       } else {
-        void handleRender60MinMaster(activeEpisode.id);
+        setShowDriveDrawer(true);
+        setDriveNotice(
+          "Connect Google Drive below to produce and download full 1080p .MP4 files."
+        );
       }
     }
-  }, [exportSignal, activeEpisode, activeMaster, handleRender60MinMaster]);
+  }, [exportSignal, activeEpisode, activeMaster, activeExternalUrl, activeDriveEmbed]);
 
-  // Reset video error and pause canvas audio on lesson switch
+  // Load 12-chapter 60+ minute manifest & reset playback state cleanly on lesson switch
   useEffect(() => {
+    let cancelled = false;
     setVideoError(null);
-    setStudioError(null);
-    setStudioStatus(null);
-    setMasterActionError(null);
-    setCanvasPlaying(false);
-    setCanvasTime(0);
-    canvasTimeRef.current = 0;
-    if (canvasAudioRef.current) {
-      canvasAudioRef.current.pause();
-      canvasAudioRef.current.currentTime = 0;
+    setVoiceoverError(null);
+    setIsLoadingVoiceover(false);
+    setIsPlaying(false);
+    setPlayheadSec(0);
+    playheadRef.current = 0;
+    setActiveChapterIdx(0);
+    activeChapterIdxRef.current = 0;
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.pause();
+      voiceAudioRef.current.removeAttribute("src");
+      voiceAudioRef.current.load();
     }
+
+    fetch(`/api/suite/chapters/${encodeURIComponent(selectedEpisodeId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: StudioChaptersManifest | null) => {
+        if (!cancelled && data && data.slug === selectedEpisodeId) {
+          setChaptersManifest(data);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedEpisodeId]);
 
-  // Preload all 8 real-life documentary 35mm cinema stills once
-  useEffect(() => {
-    (Object.entries(DOC_SCENE_IMAGE_URLS) as Array<[Exclude<DocAssetKey, "tier-cover">, string]>).forEach(
-      ([key, url]) => {
-        if (docAssetsRef.current[key]) return;
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        img.onload = () => {
-          docAssetsRef.current[key] = img;
-          setAssetsReadyTick((t) => t + 1);
-        };
-        img.src = url;
-      }
-    );
-  }, []);
-
-  // Preload active tier's hardcover edition photo for Documentary Finale shot
+  // Preload active tier hardcover photo ONLY (zero shared human stock photos!)
   useEffect(() => {
     const src = SUITE_COVER_IMAGES[activeTier.id] || activeTier.coverAssetPath;
     const img = new Image();
@@ -397,120 +781,120 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
     img.src = src;
   }, [activeTier.id, activeTier.coverAssetPath]);
 
-  const scaledScenes = useMemo<TrainingScene[]>(() => {
-    const layoutMap: Record<VisualLayoutId, TrainingSceneLayout> = {
-      "editorial-cover-stage": "title-kinetic",
-      "split-contrast-versus": "before-after",
-      "commission-growth-chart": "metric-spotlight",
-      "process-blueprint-flow": "concept-diagram",
-      "pullquote-spotlight": "title-kinetic",
-      "live-script-terminal": "workspace-prompt",
-      "staircase-ascension-ladder": "layer-stack",
-      "scorecard-kpi-dashboard": "metric-spotlight",
-      "objection-reframe-matrix": "before-after",
-      "layered-pyramid-stack": "layer-stack",
-      "execution-checklist-board": "checklist-steps",
-      "closing-action-manifesto": "practice-challenge",
-    };
-
-    const storyboard = buildUniqueVisualStoryboard(activeEpisode, effectiveDuration);
-    const macroBeats = storyboard.filter((b) => b.stage === 1);
-    const count = Math.max(1, macroBeats.length);
-    const fallbackCycle: TrainingSceneLayout[] = [
-      "before-after",
-      "concept-diagram",
-      "metric-spotlight",
-      "workspace-prompt",
-      "layer-stack",
-      "checklist-steps",
-      "practice-challenge",
-      "title-kinetic",
-    ];
-    let prevLayout: TrainingSceneLayout | null = null;
-
-    return macroBeats.map((beat, idx) => {
-      let mapped = layoutMap[beat.layout] ?? "concept-diagram";
-      if (mapped === prevLayout) {
-        mapped = fallbackCycle[(idx + activeEpisode.number) % fallbackCycle.length];
-        if (mapped === prevLayout) {
-          mapped = fallbackCycle[(idx + activeEpisode.number + 1) % fallbackCycle.length];
-        }
-      }
-      prevLayout = mapped;
-
-      return {
-        id: `${activeEpisode.id}-live-ch-${idx + 1}`,
-        startSec: (idx / count) * effectiveDuration,
-        endSec: ((idx + 1) / count) * effectiveDuration,
-        beatLabel: beat.chapterLabel,
-        layout: mapped,
-        kicker: beat.kicker,
-        headline: beat.headline,
-        subheadline: beat.subheadline,
-        statValue: beat.statValue,
-        statLabel: beat.statLabel,
-        beforeLabel: "AMATEUR TRAP",
-        beforeTitle: beat.beforeTitle,
-        beforePoints: beat.beforePoints,
-        afterLabel: `${activeTier.name.toUpperCase()} OPERATOR`,
-        afterTitle: beat.afterTitle,
-        afterPoints: beat.afterPoints,
-        workspaceMode: "Plan",
-        promptText: beat.promptText,
-        outputTitle: `${activeTier.name} Execution Deliverables`,
-        outputItems: beat.outputItems,
-        nodes: beat.steps.map((s, si) => ({
-          tag: s.tag,
-          title: s.title,
-          detail: s.detail,
-          tone: si === 0 ? "ember" : si === 1 ? "sky" : "emerald",
-        })),
-        steps: beat.steps.map((s, si) => ({
-          step: `0${si + 1}`,
-          title: s.title,
-          detail: s.detail,
-        })),
-        metrics: beat.metrics.slice(0, 3).map((m) => ({
-          label: m.label,
-          value: m.value,
-          barPct: m.pct,
-          note: m.note,
-        })),
-        layers: beat.steps.map((s, si) => ({
-          badge: s.tag,
-          title: s.title,
-          role: s.detail,
-          example: beat.afterPoints[si] || beat.subheadline,
-        })),
-        templateText: beat.actionDrill,
-        challengePrompt: beat.promptText,
-      };
-    });
-  }, [activeEpisode, activeTier.name, effectiveDuration]);
-
-  const canvasCaptions = useMemo(() => {
-    const joined = activeDialogue
-      .map(
-        (d) =>
-          `${d.speaker.toUpperCase()}: ${d.text
-            .replace(/<[^>]+>/g, "")
-            .replace(/\|[^|]+\|/g, "")
-            .trim()}`
-      )
-      .join(" ");
-    return buildTrainingCaptionsFromScript(joined, effectiveDuration);
-  }, [activeDialogue, effectiveDuration]);
+  const activeChapterDialogue = chapterDialogueMap[`${activeEpisode.id}:${activeChapterIdx}`];
 
   const filmStoryboard = useMemo(() => {
-    return buildExplainerFilmStoryboard(activeEpisode, effectiveDuration);
-  }, [activeEpisode, effectiveDuration]);
+    return buildExplainerFilmStoryboard(activeEpisode, effectiveDuration, activeChapterDialogue);
+  }, [activeEpisode, effectiveDuration, activeChapterDialogue]);
 
   const activeVfxLabel = useMemo(() => {
-    if (activeEpisode.number === 1) return "Documentary & Animated Explainer Template";
+    if (activeEpisode.number === 1) return "60+ Min Masterclass · 1080p Studio";
     return VFX_HUMAN_LABELS[getPrimaryVfxForLesson(activeEpisode.number)];
   }, [activeEpisode.number]);
 
-  // Render live 60 FPS Documentary & Animated Explainer frame in Live Stage mode
+  const isCanvasProductionMode = !activeDriveEmbed && !activePlayableVideoUrl;
+
+  // Compute chapter start/end timing cleanly for any chapter 0..11
+  const getChapterWindow = useCallback(
+    (chIdx: number): { startSec: number; durationSec: number } => {
+      if (
+        chaptersManifest &&
+        chaptersManifest.slug === activeEpisode.id &&
+        chaptersManifest.chapters[chIdx]
+      ) {
+        return {
+          startSec: chaptersManifest.chapters[chIdx].startSec,
+          durationSec: chaptersManifest.chapters[chIdx].durationSec,
+        };
+      }
+      const perCh = effectiveDuration / 12;
+      return { startSec: chIdx * perCh, durationSec: perCh };
+    },
+    [chaptersManifest, activeEpisode.id, effectiveDuration]
+  );
+
+  const findChapterForGlobalTime = useCallback(
+    (globalSec: number): { chapterIdx: number; offsetSec: number } => {
+      if (chaptersManifest && chaptersManifest.slug === activeEpisode.id) {
+        const chs = chaptersManifest.chapters;
+        for (let i = 0; i < chs.length; i++) {
+          const end = chs[i].startSec + chs[i].durationSec;
+          if (globalSec < end || i === chs.length - 1) {
+            return {
+              chapterIdx: i,
+              offsetSec: Math.max(0, globalSec - chs[i].startSec),
+            };
+          }
+        }
+      }
+      const perCh = effectiveDuration / 12;
+      const idx = Math.max(0, Math.min(11, Math.floor(globalSec / perCh)));
+      return { chapterIdx: idx, offsetSec: Math.max(0, globalSec - idx * perCh) };
+    },
+    [chaptersManifest, activeEpisode.id, effectiveDuration]
+  );
+
+  // Fetch & cache a chapter's crystal-clear zero-static MP3 (+ synchronized chapter dialogue script)
+  const fetchChapterAudioCached = useCallback(
+    async (slug: string, chIdx: number): Promise<{ blobUrl: string; durationSec: number }> => {
+      const key = `${slug}:${chIdx}`;
+      const existing = chapterBlobCacheRef.current[key];
+      if (existing) return existing;
+
+      const inflight = chapterFetchPromisesRef.current[key];
+      if (inflight) return inflight;
+
+      const promise = (async () => {
+        const audioUrl = `/api/suite/chapter-audio/${encodeURIComponent(slug)}/${chIdx}`;
+        const resp = await fetch(audioUrl, { method: "GET" });
+        if (!resp.ok) {
+          const errJson = await resp.json().catch(() => null);
+          throw new Error(
+            errJson?.error || `Could not produce Chapter ${chIdx + 1} studio voiceover.`
+          );
+        }
+        const blob = await resp.blob();
+        const blobUrl = URL.createObjectURL(blob);
+
+        // Fetch synchronized spoken script turns for this chapter quietly
+        fetch(`/api/suite/chapter-script/${encodeURIComponent(slug)}/${chIdx}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((doc) => {
+            if (doc && Array.isArray(doc.turns) && doc.turns.length > 0) {
+              setChapterDialogueMap((prev) => ({
+                ...prev,
+                [key]: doc.turns,
+              }));
+            }
+          })
+          .catch(() => {});
+
+        // Refresh chapter manifest so cached flags and exact durations stay up to date
+        fetch(`/api/suite/chapters/${encodeURIComponent(slug)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((manifest: StudioChaptersManifest | null) => {
+            if (manifest && manifest.slug === slug) {
+              setChaptersManifest(manifest);
+            }
+          })
+          .catch(() => {});
+
+        const entry = { blobUrl, durationSec: 315 };
+        chapterBlobCacheRef.current[key] = entry;
+        return entry;
+      })();
+
+      chapterFetchPromisesRef.current[key] = promise;
+      try {
+        return await promise;
+      } finally {
+        delete chapterFetchPromisesRef.current[key];
+      }
+    },
+    []
+  );
+
+  // Draw crisp 1920x1080 Zero-Duplicate Animated Masterclass Frame
   const drawFrame = useCallback(
     (timeSec: number) => {
       const canvas = canvasRef.current;
@@ -518,7 +902,9 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       const dynamicAudio =
-        0.34 + 0.56 * Math.abs(Math.sin(timeSec * 6.8) * 0.65 + Math.cos(timeSec * 3.7) * 0.35);
+        0.34 +
+        0.56 *
+          Math.abs(Math.sin(timeSec * 6.8) * 0.65 + Math.cos(timeSec * 3.7) * 0.35);
       renderExplainerFilmFrame({
         ctx: ctx as unknown as UniversalCanvas2D,
         width: canvas.width,
@@ -528,100 +914,197 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
         captions: filmStoryboard.captions,
         timeSec,
         totalDurationSec: effectiveDuration,
-        audioLevel: canvasPlaying ? dynamicAudio : 0.48,
+        audioLevel: isPlaying ? dynamicAudio : 0.42,
         assets: docAssetsRef.current,
       });
     },
-    [
-      activeEpisode,
-      filmStoryboard,
-      effectiveDuration,
-      canvasPlaying,
-      assetsReadyTick,
-    ]
+    [activeEpisode, filmStoryboard, effectiveDuration, isPlaying, assetsReadyTick]
   );
 
   useEffect(() => {
-    if (stageMode !== "canvas") return;
-    drawFrame(canvasTime);
-  }, [stageMode, canvasTime, drawFrame]);
+    if (!isCanvasProductionMode) return;
+    drawFrame(playheadSec);
+  }, [isCanvasProductionMode, playheadSec, drawFrame]);
 
+  // Load & play a specific chapter + offset seamlessly, and prefetch the next chapter in background!
+  const playChapterAtOffset = useCallback(
+    async (chIdx: number, offsetSec: number, autoStart = true) => {
+      const audio = voiceAudioRef.current;
+      if (!audio) return;
+
+      const targetSlug = activeEpisode.id;
+      const boundedCh = Math.max(0, Math.min(11, chIdx));
+      setVoiceoverError(null);
+
+      try {
+        const key = `${targetSlug}:${boundedCh}`;
+        const alreadyCached = Boolean(chapterBlobCacheRef.current[key]);
+        if (!alreadyCached) {
+          setIsLoadingVoiceover(true);
+          setLoadingChapterLabel(
+            `Producing Chapter ${boundedCh + 1} of 12 (Zero-Static Studio Audio)…`
+          );
+        }
+
+        const loaded = await fetchChapterAudioCached(targetSlug, boundedCh);
+
+        // Guard against lesson switch while loading
+        if (activeEpisode.id !== targetSlug) return;
+
+        const needsSrcSwap =
+          audio.src !== loaded.blobUrl || activeChapterIdxRef.current !== boundedCh;
+
+        if (needsSrcSwap) {
+          await new Promise<void>((resolve, reject) => {
+            const onLoaded = () => {
+              cleanup();
+              if (Number.isFinite(audio.duration) && audio.duration > 10) {
+                chapterBlobCacheRef.current[key] = {
+                  blobUrl: loaded.blobUrl,
+                  durationSec: Math.round(audio.duration),
+                };
+              }
+              resolve();
+            };
+            const onErr = () => {
+              cleanup();
+              reject(new Error("Chapter audio stream failed to decode."));
+            };
+            const cleanup = () => {
+              audio.removeEventListener("loadedmetadata", onLoaded);
+              audio.removeEventListener("error", onErr);
+            };
+            audio.addEventListener("loadedmetadata", onLoaded);
+            audio.addEventListener("error", onErr);
+            audio.src = loaded.blobUrl;
+            audio.muted = isMuted;
+            audio.load();
+          });
+        }
+
+        activeChapterIdxRef.current = boundedCh;
+        setActiveChapterIdx(boundedCh);
+
+        const clampedOffset = Math.max(
+          0,
+          Number.isFinite(audio.duration)
+            ? Math.min(offsetSec, Math.max(0, audio.duration - 0.5))
+            : offsetSec
+        );
+        audio.currentTime = clampedOffset;
+        audio.muted = isMuted;
+
+        const chWin = getChapterWindow(boundedCh);
+        const globalPos = chWin.startSec + clampedOffset;
+        playheadRef.current = globalPos;
+        setPlayheadSec(globalPos);
+        drawFrame(globalPos);
+
+        if (autoStart) {
+          await audio.play();
+          setIsPlaying(true);
+        }
+
+        // Automatically prefetch next chapter (k + 1) in the background for uninterrupted 60+ min flow!
+        if (boundedCh + 1 < 12) {
+          void fetchChapterAudioCached(targetSlug, boundedCh + 1).catch(() => {});
+        }
+      } catch (err: unknown) {
+        setVoiceoverError(
+          err instanceof Error
+            ? err.message
+            : "Could not start chapter voiceover playback."
+        );
+        setIsPlaying(false);
+      } finally {
+        setIsLoadingVoiceover(false);
+      }
+    },
+    [activeEpisode.id, fetchChapterAudioCached, isMuted, getChapterWindow, drawFrame]
+  );
+
+  // 60 FPS lockstep sync with crystal-clear Marcus & Devon 12-chapter studio voiceover
   useEffect(() => {
-    if (stageMode !== "canvas" || !canvasPlaying) return;
+    if (!isCanvasProductionMode || !isPlaying) return;
     let rafId = 0;
-    let lastPerf = performance.now();
-    const tick = (now: number) => {
-      const audio = canvasAudioRef.current;
+    const tick = () => {
+      const audio = voiceAudioRef.current;
       if (audio && !audio.paused && audio.readyState >= 2) {
-        canvasTimeRef.current = audio.currentTime;
-        setCanvasTime(audio.currentTime);
-        drawFrame(audio.currentTime);
+        const chWin = getChapterWindow(activeChapterIdxRef.current);
+        const globalT = Math.min(effectiveDuration, chWin.startSec + audio.currentTime);
+        playheadRef.current = globalT;
+        setPlayheadSec(globalT);
+        drawFrame(globalT);
         rafId = requestAnimationFrame(tick);
       } else {
-        // Smooth 60 FPS clock playback even on lessons without an audio track yet
-        const dt = Math.min(0.1, (now - lastPerf) / 1000);
-        lastPerf = now;
-        const nextT = canvasTimeRef.current + dt;
-        if (nextT >= effectiveDuration) {
-          canvasTimeRef.current = 0;
-          setCanvasTime(0);
-          setCanvasPlaying(false);
-          drawFrame(0);
-          return;
-        }
-        canvasTimeRef.current = nextT;
-        setCanvasTime(nextT);
-        drawFrame(nextT);
         rafId = requestAnimationFrame(tick);
       }
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [stageMode, canvasPlaying, drawFrame, effectiveDuration]);
+  }, [isCanvasProductionMode, isPlaying, getChapterWindow, effectiveDuration, drawFrame]);
 
-  const handleToggleCanvasPlay = async () => {
-    const audio = canvasAudioRef.current;
-    if (canvasPlaying) {
-      if (audio) audio.pause();
-      setCanvasPlaying(false);
+  const handleChapterAudioEnded = useCallback(() => {
+    const nextCh = activeChapterIdxRef.current + 1;
+    if (nextCh < 12) {
+      void playChapterAtOffset(nextCh, 0, true);
+    } else {
+      setIsPlaying(false);
+      playheadRef.current = 0;
+      setPlayheadSec(0);
+      activeChapterIdxRef.current = 0;
+      setActiveChapterIdx(0);
+      drawFrame(0);
+    }
+  }, [playChapterAtOffset, drawFrame]);
+
+  const handleTogglePlay = async () => {
+    const audio = voiceAudioRef.current;
+    if (!audio) return;
+
+    if (isPlaying) {
+      audio.pause();
+      setIsPlaying(false);
       return;
     }
-    const hasAudioSrc = Boolean(customAudio?.audioUrl || activeMaster);
-    if (audio && hasAudioSrc) {
-      try {
-        audio.currentTime = canvasTimeRef.current;
-        await audio.play();
-      } catch {
-        // Fall through to silent 60 FPS visual preview playback
-      }
-    }
-    setCanvasPlaying(true);
+
+    const { chapterIdx, offsetSec } = findChapterForGlobalTime(playheadRef.current);
+    await playChapterAtOffset(chapterIdx, offsetSec, true);
   };
 
-  const handleSeekBeat = (beatIndex: number) => {
-    const targetSec = filmStoryboard.shots[beatIndex]?.startSec ?? 0;
-    if (stageMode === "video" && videoRef.current && activeMaster) {
-      videoRef.current.currentTime = targetSec;
-      videoRef.current.play().catch(() => {});
-    } else if (stageMode === "canvas") {
-      canvasTimeRef.current = targetSec;
-      if (canvasAudioRef.current) {
-        canvasAudioRef.current.currentTime = targetSec;
+  const handleSeekGlobalTime = (targetGlobalSec: number, startPlayback = false) => {
+    const clamped = Math.max(0, Math.min(effectiveDuration, targetGlobalSec));
+    playheadRef.current = clamped;
+    setPlayheadSec(clamped);
+    drawFrame(clamped);
+
+    const { chapterIdx, offsetSec } = findChapterForGlobalTime(clamped);
+    const shouldPlay = startPlayback || isPlayingRef.current;
+    if (chapterIdx === activeChapterIdxRef.current && voiceAudioRef.current?.src) {
+      const audio = voiceAudioRef.current;
+      if (Number.isFinite(audio.duration)) {
+        audio.currentTime = Math.min(offsetSec, Math.max(0, audio.duration - 0.5));
       }
-      setCanvasTime(targetSec);
-      drawFrame(targetSec);
-    } else if (activeMaster) {
-      setStageMode("video");
-      setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.currentTime = targetSec;
-          videoRef.current.play().catch(() => {});
-        }
-      }, 80);
+      if (shouldPlay && audio.paused) {
+        audio.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
+    } else if (shouldPlay) {
+      void playChapterAtOffset(chapterIdx, offsetSec, true);
     } else {
-      canvasTimeRef.current = targetSec;
-      setCanvasTime(targetSec);
-      setStageMode("canvas");
+      activeChapterIdxRef.current = chapterIdx;
+      setActiveChapterIdx(chapterIdx);
+    }
+  };
+
+  const handleSeekChapter = (chIdx: number) => {
+    const chWin = getChapterWindow(chIdx);
+    if (videoRef.current && activePlayableVideoUrl) {
+      videoRef.current.currentTime = chWin.startSec;
+      videoRef.current.play().catch(() => {});
+      return;
+    }
+    if (isCanvasProductionMode) {
+      void playChapterAtOffset(chIdx, 0, true);
     }
   };
 
@@ -635,119 +1118,7 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
     }
   };
 
-  const handleUpdateTurn = (
-    idx: number,
-    patch: Partial<SuiteDialogueTurn>
-  ) => {
-    setDialogueByEp((prev) => {
-      const list = [...(prev[activeEpisode.id] ?? activeEpisode.dialogue)];
-      list[idx] = { ...list[idx], ...patch };
-      return { ...prev, [activeEpisode.id]: list };
-    });
-  };
-
-  const handleSynthesizeDualHost = async () => {
-    setIsSynthesizing(true);
-    setStudioError(null);
-    setStudioStatus("Synthesizing genuine dual-host voices with Gemini 3.8 Studio TTS…");
-    try {
-      const res = await fetch("/api/tts/dual-host", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          dialogue: activeDialogue,
-          hostAVoice,
-          hostBVoice,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || "Dual-host synthesis failed.");
-      }
-
-      const byteStr = atob(data.audioBase64);
-      const bytes = new Uint8Array(byteStr.length);
-      for (let i = 0; i < byteStr.length; i++) bytes[i] = byteStr.charCodeAt(i);
-      const blob = new Blob([bytes], { type: data.mimeType || "audio/wav" });
-      const audioUrl = URL.createObjectURL(blob);
-
-      const dur = await new Promise<number>((resolve) => {
-        const probe = new Audio(audioUrl);
-        probe.addEventListener("loadedmetadata", () => {
-          resolve(Number.isFinite(probe.duration) && probe.duration > 0 ? Math.round(probe.duration) : activeEpisode.durationSec);
-        });
-        probe.addEventListener("error", () => resolve(activeEpisode.durationSec));
-      });
-
-      setCustomAudioByEp((prev) => ({
-        ...prev,
-        [activeEpisode.id]: {
-          audioUrl,
-          audioBase64: data.audioBase64,
-          durationSec: dur,
-          hostAVoice,
-          hostBVoice,
-        },
-      }));
-      setStudioStatus(
-        `Fresh dual-host studio audio ready (${formatClock(dur)} · ${hostAVoice} & ${hostBVoice}).`
-      );
-    } catch (err) {
-      setStudioError(
-        err instanceof Error ? err.message : "Could not synthesize dual-host audio."
-      );
-      setStudioStatus(null);
-    } finally {
-      setIsSynthesizing(false);
-    }
-  };
-
-  const handleRenderCustomMp4 = async () => {
-    setIsRenderingMp4(true);
-    setStudioError(null);
-    setStudioStatus("Encoding 1080p HD MP4 master on server…");
-    try {
-      const res = await fetch("/api/training/render", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          slug: activeEpisode.id,
-          episodeNumber: activeEpisode.number,
-          chapterTitle: `${activeTier.name} — ${activeTier.tagline}`,
-          lessonTitle: activeEpisode.title,
-          themeId: activeThemeId,
-          scenes: scaledScenes,
-          captions: canvasCaptions,
-          durationSec: effectiveDuration,
-          showCaptions: true,
-          showHud: true,
-          customAudioBase64: customAudio?.audioBase64 ?? null,
-          customAudioExt: "wav",
-        }),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data?.error || "Could not render custom MP4.");
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      triggerBrowserDownload(
-        url,
-        `roseram-custom-lesson${String(activeEpisode.number).padStart(2, "0")}-${activeEpisode.id}-1080p.mp4`
-      );
-      setTimeout(() => URL.revokeObjectURL(url), 15000);
-      setStudioStatus("Custom 1080p HD MP4 downloaded.");
-    } catch (err) {
-      setStudioError(
-        err instanceof Error ? err.message : "Custom MP4 render failed."
-      );
-      setStudioStatus(null);
-    } finally {
-      setIsRenderingMp4(false);
-    }
-  };
-
-  // Filtered sidebar groups
+  // Filtered 36-lesson sidebar groups
   const filteredGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return ROSERAM_SUITE_TIERS.filter(
@@ -760,8 +1131,8 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
           if (!q) return true;
           return (
             ep.title.toLowerCase().includes(q) ||
-            ep.summary.toLowerCase().includes(q) ||
             ep.hook.toLowerCase().includes(q) ||
+            ep.coreTruth.toLowerCase().includes(q) ||
             tier.name.toLowerCase().includes(q)
           );
         }),
@@ -769,23 +1140,18 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
       .filter((g) => g.episodes.length > 0);
   }, [tierFilter, searchQuery]);
 
-  // Income Modeler calculations
+  // 75% Commission Income Modeler calculations
   const incomeMetrics = useMemo(() => {
-    let monthlyGross = 0;
-    let monthlyComm = 0;
-    let totalSales = 0;
     const rows = ROSERAM_SUITE_TIERS.map((tier) => {
-      const count = monthlySales[tier.id] || 0;
+      const count = monthlySales[tier.id] ?? 0;
       const gross = count * tier.priceUsd;
       const comm = count * tier.commissionUsd;
-      monthlyGross += gross;
-      monthlyComm += comm;
-      totalSales += count;
       return { tier, count, gross, comm };
     });
+    const monthlyComm = rows.reduce((acc, r) => acc + r.comm, 0);
+    const totalSales = rows.reduce((acc, r) => acc + r.count, 0);
     return {
       rows,
-      monthlyGross,
       monthlyComm,
       annualComm: monthlyComm * 12,
       totalSales,
@@ -794,124 +1160,108 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
   }, [monthlySales]);
 
   // =========================================================================
-  // VIEW 2: PRODUCT SUITE OVERVIEW (5 LUXURY BOOK-CLOTH EDITIONS)
+  // VIEW 2: PRODUCT SUITE EDITION SHOWCASE
   // =========================================================================
   if (activeView === "suite") {
     return (
       <main className="flex-1 bg-[#F8F9FB]">
         <section className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-16">
           <div className="max-w-3xl">
-            <p className="text-xs font-mono text-slate-500 tracking-wide">
-              Roseram Product Suite · 5 Tiers · 75% Eligible Net Commission
+            <p className="text-xs font-mono text-slate-500">
+              Roseram Five-Tier Curriculum &amp; 75% Commission Architecture
             </p>
-            <h1 className="mt-3 text-3xl sm:text-4xl lg:text-[44px] font-bold tracking-tight text-slate-950 leading-[1.12] [text-wrap:balance]">
-              Anyone can create an app. Almost nobody develops the person worthy of real income.
+            <h1 className="mt-2 text-3xl sm:text-4xl font-bold tracking-tight text-slate-950 [text-wrap:balance]">
+              Five editions built to elevate your personal standards and online income.
             </h1>
-            <p className="mt-5 text-base text-slate-600 leading-relaxed max-w-2xl">
-              Five progressive editions — from $25 AI &amp; self-development foundations to $3,000 executive leadership &amp; super intelligence — scaled with {ROSERAM_SUITE_EPISODES.length} full 60+ minute dual-host HD masterclasses ready to stream, render, and download as .MP4 for your platform.
+            <p className="mt-3 text-sm sm:text-base text-slate-600 leading-relaxed">
+              Every edition pairs real AI education with personal development, positioning, and ethical monetization across all 36 studio lessons.
             </p>
           </div>
 
-          <div className="mt-12 divide-y divide-slate-200 border-t border-b border-slate-200">
+          <div className="mt-12 space-y-10">
             {ROSERAM_SUITE_TIERS.map((tier) => {
               const tierEpisodes = ROSERAM_SUITE_EPISODES.filter(
-                (e) => e.tierId === tier.id
+                (ep) => ep.tierId === tier.id
               );
-              const coverSrc = SUITE_COVER_IMAGES[tier.id] || tier.coverAssetPath;
               return (
                 <article
                   key={tier.id}
-                  className="py-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch"
+                  className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start pt-10 border-t border-slate-200 first:border-t-0 first:pt-0"
                 >
                   <div className="lg:col-span-5">
                     <div
-                      className="relative w-full aspect-video lg:h-full rounded-xl overflow-hidden border border-slate-200/80"
+                      className="relative rounded-xl overflow-hidden aspect-video border border-slate-200/80"
                       style={{ backgroundColor: tier.surfaceHex }}
                     >
                       <img
-                        src={coverSrc}
+                        src={SUITE_COVER_IMAGES[tier.id] || tier.coverAssetPath}
                         alt={`${tier.name} — ${tier.editionFinish}`}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent" />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent" />
                       <div className="absolute bottom-4 left-4 right-4 text-white">
-                        <p className="text-xs font-mono text-white/75">
-                          {tier.index}. {tier.level} · {tier.tagline}
+                        <p className="text-[11px] font-mono text-white/80">
+                          {tier.index} · {tier.level}
                         </p>
-                        <p className="mt-1 text-lg font-bold tracking-tight">
+                        <p className="text-lg font-bold tracking-tight">
                           {tier.name}
                         </p>
                       </div>
                     </div>
                   </div>
 
-                  <div className="lg:col-span-7 flex flex-col justify-between">
-                    <div>
-                      <div className="flex flex-wrap items-baseline justify-between gap-4">
-                        <div>
-                          <p className="text-xs font-mono text-slate-500">
-                            {tier.index}. {tier.level} · {tier.subtitle}
-                          </p>
-                          <h2 className="mt-1.5 text-2xl font-bold tracking-tight text-slate-950">
-                            {tier.name} — {tier.tagline}
-                          </h2>
-                        </div>
-                        <div className="text-right">
-                          <div className="text-2xl font-bold font-mono tabular-nums text-slate-950">
-                            {formatUsd(tier.priceUsd)}
-                          </div>
-                          <p className="text-xs text-slate-500">
-                            USD · one-time price
-                          </p>
-                        </div>
+                  <div className="lg:col-span-7">
+                    <div className="flex flex-wrap items-baseline justify-between gap-4">
+                      <div>
+                        <p className="text-xs font-mono text-slate-500">
+                          {tier.tagline} · {tier.editionFinish}
+                        </p>
+                        <h2 className="mt-1 text-2xl font-bold tracking-tight text-slate-950">
+                          {tier.subtitle}
+                        </h2>
                       </div>
+                      <div className="text-right font-mono tabular-nums">
+                        <p className="text-2xl font-bold text-slate-950">
+                          {formatUsd(tier.priceUsd)}
+                        </p>
+                        <p className="text-xs text-emerald-800 font-semibold">
+                          {formatUsd(tier.commissionUsd)} commission (75%)
+                        </p>
+                      </div>
+                    </div>
 
-                      <p className="mt-4 text-sm sm:text-[15px] text-slate-600 leading-relaxed">
-                        {tier.description}
+                    <p className="mt-3 text-sm text-slate-600 leading-relaxed">
+                      {tier.description}
+                    </p>
+
+                    <div className="mt-5 pt-4 border-t border-slate-200">
+                      <p className="text-xs font-mono text-slate-500 mb-2">
+                        {tierEpisodes.length} Studio Lessons Included
                       </p>
-
-                      <div className="mt-5 pt-4 border-t border-slate-200/80 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600">
-                        <span className="font-mono font-semibold text-emerald-800 tabular-nums">
-                          75% eligible net commission ({formatUsd(tier.commissionUsd)})
-                        </span>
-                        <span aria-hidden="true" className="text-slate-300">
-                          ·
-                        </span>
-                        <span>{tier.editionFinish}</span>
-                      </div>
-
-                      <div className="mt-5 space-y-1.5">
-                        {tierEpisodes.map((ep) => {
-                          const rec = mastersState?.records[ep.id];
-                          return (
-                            <button
-                              key={ep.id}
-                              type="button"
-                              onClick={() => {
-                                setSelectedEpisodeId(ep.id);
-                                setTierFilter(tier.id);
-                                setStageMode("video");
-                                onChangeView("curriculum");
-                              }}
-                              className="w-full text-left flex items-center justify-between gap-4 py-2 px-3 rounded-lg hover:bg-white transition-colors group cursor-pointer"
-                            >
-                              <span className="text-sm text-slate-800 group-hover:text-slate-950 font-medium truncate">
-                                <span className="font-mono text-xs text-slate-400 mr-2.5 tabular-nums">
-                                  {String(ep.number).padStart(2, "0")}
-                                </span>
-                                {ep.title}
+                      <div className="divide-y divide-slate-200/70">
+                        {tierEpisodes.map((ep) => (
+                          <button
+                            key={ep.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedEpisodeId(ep.id);
+                              setTierFilter(tier.id);
+                              onChangeView("curriculum");
+                            }}
+                            className="w-full text-left flex items-center justify-between gap-4 py-2 px-3 rounded-lg hover:bg-white transition-colors group cursor-pointer"
+                          >
+                            <span className="text-sm text-slate-800 group-hover:text-slate-950 font-medium truncate">
+                              <span className="font-mono text-xs text-slate-400 mr-2.5 tabular-nums">
+                                {String(ep.number).padStart(2, "0")}
                               </span>
-                              <span className="text-xs font-mono text-slate-500 shrink-0 tabular-nums">
-                                {rec?.is60MinMaster
-                                  ? `${formatClock(rec.durationSec)} · HD`
-                                  : rec
-                                    ? `${formatClock(rec.durationSec)} · 24fps Cinema`
-                                    : "60m render"}
-                              </span>
-                            </button>
-                          );
-                        })}
+                              {ep.title}
+                            </span>
+                            <span className="text-xs font-mono text-slate-500 shrink-0 tabular-nums">
+                              {resolveDriveEmbed(ep.id) ? "1080p HD" : formatClock(ep.durationSec)}
+                            </span>
+                          </button>
+                        ))}
                       </div>
                     </div>
 
@@ -921,7 +1271,6 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
                         onClick={() => {
                           setSelectedEpisodeId(tierEpisodes[0].id);
                           setTierFilter(tier.id);
-                          setStageMode("video");
                           onChangeView("curriculum");
                         }}
                         className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -929,22 +1278,6 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
                         <Play className="w-3.5 h-3.5" />
                         <span>Watch {tier.shortName} ({tierEpisodes.length} Lessons)</span>
                       </button>
-
-                      {tierEpisodes.some((ep) => !mastersState?.records[ep.id]?.is60MinMaster) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void handleQueueTier60Min(tier.id);
-                            setSelectedEpisodeId(tierEpisodes[0].id);
-                            setTierFilter(tier.id);
-                            onChangeView("curriculum");
-                          }}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Film className="w-3.5 h-3.5 text-amber-700" />
-                          <span>Render All {tier.shortName} 60m .MP4s</span>
-                        </button>
-                      )}
 
                       <a
                         href={tier.productUrl}
@@ -982,7 +1315,7 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
                 Model your monthly online income across all five editions.
               </h1>
               <p className="mt-3 text-sm sm:text-base text-slate-600 leading-relaxed">
-                Adjust monthly conversions per tier to see how accessible entry offers ($25–$100) and high-ticket authority ($500–$3,000) combine into a real independent income. Examples reflect 75% eligible net commission before applicable deductions.
+                Adjust monthly conversions per tier to see how accessible entry offers ($25–$100) and high-ticket authority ($500–$3,000) combine into a real independent income.
               </p>
             </div>
 
@@ -1013,7 +1346,6 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
             </div>
           </div>
 
-          {/* Summary KPI Row */}
           <div className="mt-10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 border-y border-slate-200 py-7 bg-white px-6 rounded-xl">
             <div>
               <p className="text-xs font-mono text-slate-500">
@@ -1049,7 +1381,6 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
             </div>
           </div>
 
-          {/* Interactive Sliders + Tier Breakdown */}
           <div className="mt-10 grid grid-cols-1 lg:grid-cols-12 gap-10">
             <div className="lg:col-span-7 space-y-6">
               {incomeMetrics.rows.map(({ tier, count, comm }) => {
@@ -1159,15 +1490,12 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
                 </div>
 
                 <div className="mt-8 pt-6 border-t border-slate-200">
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    Ready to build the personal standards, media distribution, and closing conviction required for this mix?
-                  </p>
                   <button
                     type="button"
                     onClick={() => onChangeView("curriculum")}
-                    className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-950 hover:bg-slate-800 text-xs font-semibold text-white transition-colors cursor-pointer"
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-950 hover:bg-slate-800 text-xs font-semibold text-white transition-colors cursor-pointer"
                   >
-                    <span>Return to 36-Lesson Training Studio</span>
+                    <span>Return to 36-Lesson Curriculum</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
@@ -1180,58 +1508,32 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
   }
 
   // =========================================================================
-  // VIEW 1 (DEFAULT): FULL 36-LESSON PRODUCT SUITE TRAINING STUDIO
+  // VIEW 1 (DEFAULT): STREAMLINED 36-LESSON CURRICULUM (ONE UNIFIED PLAYER)
   // =========================================================================
   return (
     <div className="flex-1 flex flex-col lg:flex-row min-h-[calc(100vh-60px)] bg-[#F8F9FB]">
-      {/* Hidden audio driver for Live 1080p Canvas mode */}
+      {/* Studio Voiceover Audio Driver for Unified 60+ Minute 12-Chapter Production Stage */}
       <audio
-        ref={canvasAudioRef}
-        src={customAudio?.audioUrl || (activeMaster ? activeEpisode.audioStreamUrl : undefined)}
-        preload="metadata"
-        onEnded={() => setCanvasPlaying(false)}
+        ref={voiceAudioRef}
+        preload="none"
+        onEnded={handleChapterAudioEnded}
         className="hidden"
       />
 
-      {/* Left Sidebar: 5-Tier 36-Lesson Curriculum */}
-      <aside className="w-full lg:w-[364px] xl:w-[388px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-[#F8F9FB] flex flex-col">
+      {/* Left Sidebar: Clean 5-Tier 36-Lesson Curriculum */}
+      <aside className="w-full lg:w-[356px] xl:w-[380px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-[#F8F9FB] flex flex-col">
         <div className="p-4 border-b border-slate-200 bg-white">
           <div className="flex items-baseline justify-between gap-2">
             <h2 className="text-sm font-bold tracking-tight text-slate-950">
               Product Suite Curriculum
             </h2>
             <span className="text-xs font-mono text-slate-500 tabular-nums">
-              {ROSERAM_SUITE_EPISODES.length} Lessons · {mastersState?.ready60MinCount ?? 10} Ready 60m+
+              {ROSERAM_SUITE_EPISODES.length} Lessons
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-500 leading-relaxed">
-            Full 60+ min Marcus &amp; Devon Documentary &amp; Animated Explainer Films across Spark (5), Neural (6), Agentic (7), Hyper (8), and Apex (10).
+            Marcus &amp; Devon 1080p Studio Productions across Spark, Neural, Agentic, Hyper, and Apex.
           </p>
-
-          {(mastersState?.ready60MinCount ?? 10) < ROSERAM_SUITE_EPISODES.length && (
-            <button
-              type="button"
-              disabled={isJobRunning}
-              onClick={() => void handleQueueTier60Min("all")}
-              className="mt-3 w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-60 text-xs font-semibold text-white transition-colors cursor-pointer"
-            >
-              {isJobRunning ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                  <span>
-                    Rendering Queue ({(mastersState?.queue.length ?? 0) + 1} Remaining)…
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Film className="w-3.5 h-3.5 text-amber-300" />
-                  <span>
-                    Render All {ROSERAM_SUITE_EPISODES.length - (mastersState?.ready60MinCount ?? 10)} Remaining 60m .MP4s
-                  </span>
-                </>
-              )}
-            </button>
-          )}
 
           {/* Search */}
           <div className="mt-3 relative">
@@ -1245,7 +1547,7 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
             />
           </div>
 
-          {/* Interactive Tier Filter Segmented Controls */}
+          {/* Tier Filter */}
           <div className="mt-3 flex flex-wrap gap-1 p-1 bg-slate-100 rounded-lg">
             <button
               type="button"
@@ -1276,103 +1578,76 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
         </div>
 
         {/* Grouped 36-Lesson List */}
-        <div className="flex-1 overflow-y-auto max-h-[380px] lg:max-h-[calc(100vh-248px)]">
-          {filteredGroups.map(({ tier, episodes }) => {
-            const unrenderedInTier = episodes.filter(
-              (ep) => !mastersState?.records[ep.id]?.is60MinMaster
-            ).length;
-            return (
-              <div key={tier.id}>
-                <div className="sticky top-0 z-10 px-4 py-2 bg-[#EEF1F5] border-y border-slate-200/90 flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-mono font-semibold text-slate-700 truncate">
-                    {tier.index}. {tier.name} · {formatUsd(tier.priceUsd)} ({episodes.length})
-                  </span>
-                  {unrenderedInTier > 0 ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleQueueTier60Min(tier.id)}
-                      className="text-[11px] font-mono font-semibold text-slate-900 hover:text-amber-700 transition-colors shrink-0 cursor-pointer"
-                    >
-                      Render {unrenderedInTier}× 60m
-                    </button>
-                  ) : (
-                    <span className="text-[11px] font-mono text-emerald-800 tabular-nums shrink-0">
-                      All 60m Ready
-                    </span>
-                  )}
-                </div>
+        <div className="flex-1 overflow-y-auto max-h-[380px] lg:max-h-[calc(100vh-220px)]">
+          {filteredGroups.map(({ tier, episodes }) => (
+            <div key={tier.id}>
+              <div className="sticky top-0 z-10 px-4 py-2 bg-[#EEF1F5] border-y border-slate-200/90 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono font-semibold text-slate-700 truncate">
+                  {tier.index}. {tier.name} · {formatUsd(tier.priceUsd)}
+                </span>
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0">
+                  {episodes.length} lessons
+                </span>
+              </div>
 
-                <div className="divide-y divide-slate-200/80">
-                  {episodes.map((ep) => {
-                    const isSelected = ep.id === activeEpisode.id;
-                    const rec = mastersState?.records[ep.id];
-                    const isBuildingThis = isJobRunning && activeJob?.slug === ep.id;
-                    const isQueuedThis = mastersState?.queue.includes(ep.id);
-                    return (
-                      <button
-                        key={ep.id}
-                        type="button"
-                        onClick={() => setSelectedEpisodeId(ep.id)}
-                        className={`w-full text-left px-4 py-3.5 transition-colors cursor-pointer ${
-                          isSelected
-                            ? "bg-white"
-                            : "hover:bg-white/70 bg-transparent"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 text-[11px] font-mono text-slate-500 tabular-nums">
-                              <span
-                                className={
-                                  isSelected
-                                    ? "font-bold text-slate-950"
-                                    : "text-slate-500"
-                                }
-                              >
-                                Lesson {String(ep.number).padStart(2, "0")}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              {rec?.is60MinMaster ? (
-                                <span className="text-emerald-800 font-semibold">
-                                  {formatClock(rec.durationSec)} · 60m+ HD
-                                </span>
-                              ) : isBuildingThis ? (
-                                <span className="text-amber-700 font-semibold">
-                                  Rendering {activeJob?.progressPct ?? 0}%
-                                </span>
-                              ) : isQueuedThis ? (
-                                <span className="text-amber-700">Queued 60m</span>
-                              ) : rec ? (
-                                <span className="text-slate-700 font-medium">
-                                  {formatClock(rec.durationSec)} · 24fps Explainer
-                                </span>
-                              ) : (
-                                <span>60m Ready to Render</span>
-                              )}
-                            </div>
-                            <p
-                              className={`mt-1 text-[13px] leading-snug ${
+              <div className="divide-y divide-slate-200/80">
+                {episodes.map((ep) => {
+                  const isSelected = ep.id === activeEpisode.id;
+                  const hasDrive = Boolean(resolveDriveEmbed(ep.id));
+                  return (
+                    <button
+                      key={ep.id}
+                      type="button"
+                      onClick={() => setSelectedEpisodeId(ep.id)}
+                      className={`w-full text-left px-4 py-3.5 transition-colors cursor-pointer ${
+                        isSelected
+                          ? "bg-white"
+                          : "hover:bg-white/70 bg-transparent"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-[11px] font-mono text-slate-500 tabular-nums">
+                            <span
+                              className={
                                 isSelected
                                   ? "font-bold text-slate-950"
-                                  : "font-medium text-slate-700"
-                              }`}
+                                  : "text-slate-500"
+                              }
                             >
-                              {ep.title}
-                            </p>
-                          </div>
-                          {isSelected && (
-                            <span className="mt-1 text-[11px] font-mono font-semibold text-[#B45309] shrink-0">
-                              Active
+                              Lesson {String(ep.number).padStart(2, "0")}
                             </span>
-                          )}
+                            <span aria-hidden="true">·</span>
+                            {hasDrive ? (
+                              <span className="text-emerald-800 font-semibold">
+                                60m+ HD
+                              </span>
+                            ) : (
+                              <span>60m+ Studio</span>
+                            )}
+                          </div>
+                          <p
+                            className={`mt-1 text-[13px] leading-snug ${
+                              isSelected
+                                ? "font-bold text-slate-950"
+                                : "font-medium text-slate-700"
+                            }`}
+                          >
+                            {ep.title}
+                          </p>
                         </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                        {isSelected && (
+                          <span className="mt-1 text-[11px] font-mono font-semibold text-[#B45309] shrink-0">
+                            Playing
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
-            );
-          })}
+            </div>
+          ))}
 
           {filteredGroups.length === 0 && (
             <div className="p-8 text-center text-xs text-slate-500">
@@ -1385,76 +1660,35 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
       {/* Main Broadcast Stage & Editorial Playbook */}
       <main className="flex-1 min-w-0 overflow-y-auto">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-7 lg:py-9">
-          {/* Lesson Header */}
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="max-w-3xl">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono text-slate-500">
-                <span className="font-semibold text-slate-900">
-                  Lesson {String(activeEpisode.number).padStart(2, "0")}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {activeTier.index}. {activeTier.name}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">
-                  {formatUsd(activeTier.priceUsd)}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span className="text-emerald-800 font-semibold tabular-nums">
-                  {formatUsd(activeTier.commissionUsd)} commission (75%)
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>{activeVfxLabel}</span>
-              </div>
-
-              <h1 className="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 leading-tight [text-wrap:balance]">
-                Lesson {activeEpisode.number}: {activeEpisode.title}
-              </h1>
-              <p className="mt-2 text-sm sm:text-[15px] text-slate-600 leading-relaxed">
-                {activeEpisode.hook}
-              </p>
+          {/* Clean Lesson Header (No Mode Switcher Clutter) */}
+          <div className="max-w-3xl">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono text-slate-500">
+              <span className="font-semibold text-slate-900">
+                Lesson {String(activeEpisode.number).padStart(2, "0")}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {activeTier.index}. {activeTier.name}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{formatUsd(activeTier.priceUsd)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-emerald-800 font-semibold tabular-nums">
+                {formatUsd(activeTier.commissionUsd)} commission (75%)
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{activeVfxLabel}</span>
             </div>
 
-            {/* Stage Mode Switch */}
-            <div className="inline-flex items-center gap-1 p-1 bg-slate-200/75 rounded-lg shrink-0">
-              <button
-                type="button"
-                onClick={() => setStageMode("video")}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  stageMode === "video"
-                    ? "bg-white text-slate-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-950"
-                }`}
-              >
-                HD Video Master
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageMode("canvas")}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  stageMode === "canvas"
-                    ? "bg-white text-slate-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-950"
-                }`}
-              >
-                1080p Live Stage
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageMode("studio")}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  stageMode === "studio"
-                    ? "bg-white text-slate-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-950"
-                }`}
-              >
-                Dual-Host Studio
-              </button>
-            </div>
+            <h1 className="mt-2 text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 leading-tight [text-wrap:balance]">
+              Lesson {activeEpisode.number}: {activeEpisode.title}
+            </h1>
+            <p className="mt-2 text-sm sm:text-[15px] text-slate-600 leading-relaxed">
+              {activeEpisode.hook}
+            </p>
           </div>
 
-          {/* Active 60-Min Batch Queue Progress Strip (Only visible when rendering) */}
+          {/* Active Background Google Drive Publish Progress (Only when actively running) */}
           {isJobRunning && activeJob && (
             <div className="mt-5 rounded-xl border border-amber-300/80 bg-amber-50/70 px-4 py-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1462,7 +1696,10 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
                   <Loader2 className="w-4 h-4 text-amber-700 animate-spin shrink-0" />
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-950 truncate">
-                      Rendering 60+ Min Cinema Master · Lesson {String(activeJob.episodeNumber).padStart(2, "0")}: {activeJob.lessonTitle}
+                      {activeJob.status === "uploading"
+                        ? "Uploading 1080p Lesson to Google Drive"
+                        : "Producing 1080p Studio Lesson"}{" "}
+                      · Lesson {String(activeJob.episodeNumber).padStart(2, "0")}
                     </p>
                     <p className="text-xs text-slate-600 font-mono truncate">
                       {activeJob.phaseLabel} ({activeJob.progressPct}%)
@@ -1478,7 +1715,7 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-300 bg-white hover:bg-amber-50 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
-                  <span>Stop Queue</span>
+                  <span>Stop</span>
                 </button>
               </div>
               <div className="mt-2.5 h-1.5 rounded-full bg-amber-200/80 overflow-hidden">
@@ -1490,459 +1727,640 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
             </div>
           )}
 
-          {masterActionError && (
-            <div className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
-              {masterActionError}
+          {/* Session Expired Resume Banner (Only if a Drive batch paused due to token expiry) */}
+          {!isJobRunning && activeJob?.driveAuthExpired && (
+            <div className="mt-5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-950">
+                    Google Drive session expired mid-upload
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    {driveHostedCount}/36 lessons are safely embedded. Reconnect to resume the remaining {remainingUnpublishedSlugs.length}.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDriveSigningIn}
+                onClick={() => void handleReconnectAndResumeDrive()}
+                className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-60 text-xs font-semibold text-white shrink-0 cursor-pointer"
+              >
+                {isDriveSigningIn ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CloudUpload className="w-3.5 h-3.5 text-emerald-300" />
+                )}
+                <span>Reconnect &amp; Resume</span>
+              </button>
             </div>
           )}
 
-          {/* Dominant Stage Frame */}
-          <div className="mt-6">
-            {stageMode === "video" && (
-              <div className="rounded-xl overflow-hidden border border-slate-200 bg-[#070B12]">
-                <div className="relative aspect-video bg-[#070B12]">
-                  {activeMaster ? (
-                    <>
-                      <video
-                        key={`${activeEpisode.id}-${activeMaster.filename}-${videoNonce}`}
-                        ref={videoRef}
-                        src={`${activeEpisode.videoStreamUrl}?v=${videoNonce}`}
-                        poster={activeEpisode.posterUrl}
-                        controls
-                        playsInline
-                        preload="metadata"
-                        onCanPlay={() => setVideoError(null)}
-                        onError={() =>
-                          setVideoError(
-                            "Stream momentarily interrupted — retry playback or switch to 1080p Live Stage."
-                          )
-                        }
-                        className="w-full h-full object-contain bg-[#070B12]"
-                      />
-                      {videoError && (
-                        <div className="absolute inset-0 bg-slate-950/90 flex flex-col items-center justify-center p-6 text-center">
-                          <p className="text-sm text-slate-200 max-w-md">
-                            {videoError}
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setVideoError(null);
-                              setVideoNonce((n) => n + 1);
-                            }}
-                            className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white text-slate-950 text-xs font-semibold cursor-pointer"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            <span>Retry Video Stream</span>
-                          </button>
-                        </div>
+          {/* ONE UNIFIED PRODUCTION STAGE */}
+          <div className="mt-6 rounded-xl overflow-hidden border border-slate-200 bg-[#070B12]">
+            <div className="relative aspect-video bg-[#070B12]">
+              {activeDriveEmbed ? (
+                <iframe
+                  key={`${activeEpisode.id}-drive-${activeDriveEmbed.fileId}`}
+                  src={activeDriveEmbed.embedUrl}
+                  title={`Lesson ${activeEpisode.number}: ${activeEpisode.title}`}
+                  allow="autoplay; fullscreen"
+                  allowFullScreen
+                  className="w-full h-full border-0 bg-[#070B12]"
+                />
+              ) : activePlayableVideoUrl ? (
+                <>
+                  <video
+                    key={`${activeEpisode.id}-${activePlayableVideoUrl}-${videoNonce}`}
+                    ref={videoRef}
+                    src={activePlayableVideoUrl}
+                    poster={activeEpisode.posterUrl}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    onCanPlay={() => setVideoError(null)}
+                    onError={() =>
+                      setVideoError("Video stream interrupted. Click retry below.")
+                    }
+                    className="w-full h-full object-contain bg-[#070B12]"
+                  />
+                  {videoError && (
+                    <div className="absolute inset-0 bg-slate-950/90 flex flex-col items-center justify-center p-6 text-center">
+                      <p className="text-sm text-slate-200 max-w-md">{videoError}</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVideoError(null);
+                          setVideoNonce((n) => n + 1);
+                        }}
+                        className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white text-slate-950 text-xs font-semibold cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry Playback</span>
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div
+                  className="relative w-full h-full cursor-pointer group"
+                  onClick={() => {
+                    if (!isLoadingVoiceover) void handleTogglePlay();
+                  }}
+                >
+                  <canvas
+                    ref={canvasRef}
+                    width={1920}
+                    height={1080}
+                    className="w-full h-full block bg-[#070B12]"
+                  />
+
+                  {/* Clean Center Play Trigger when Paused */}
+                  {!isPlaying && (
+                    <div className="absolute inset-0 bg-slate-950/25 group-hover:bg-slate-950/35 transition-colors flex flex-col items-center justify-center p-4">
+                      <button
+                        type="button"
+                        disabled={isLoadingVoiceover}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleTogglePlay();
+                        }}
+                        aria-label="Play lesson with studio voiceover"
+                        className="inline-flex items-center gap-2.5 px-6 py-3.5 rounded-full bg-white/95 hover:bg-white text-slate-950 shadow-xl transition-transform group-hover:scale-105 disabled:opacity-90 cursor-pointer"
+                      >
+                        {isLoadingVoiceover ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin text-slate-900" />
+                            <span className="text-xs font-bold tracking-tight">
+                              {loadingChapterLabel}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-5 h-5 fill-slate-950 ml-0.5" />
+                            <span className="text-xs font-bold tracking-tight">
+                              Play Lesson {String(activeEpisode.number).padStart(2, "0")} ({formatClock(effectiveDuration)})
+                            </span>
+                          </>
+                        )}
+                      </button>
+                      {voiceoverError && (
+                        <p className="mt-3 px-3 py-1.5 rounded-md bg-rose-950/90 border border-rose-500/40 text-xs text-rose-100 max-w-md text-center">
+                          {voiceoverError}
+                        </p>
                       )}
-                    </>
-                  ) : (
-                    <div className="relative w-full h-full">
-                      <img
-                        src={activeEpisode.posterUrl}
-                        alt={activeEpisode.title}
-                        className="w-full h-full object-cover opacity-55"
-                      />
-                      <div className="absolute inset-0 bg-slate-950/65 flex flex-col items-center justify-center p-6 text-center">
-                        <p className="text-xs font-mono text-amber-300 tracking-wide">
-                          LESSON {String(activeEpisode.number).padStart(2, "0")} · {activeTier.name} · 60+ MIN DOCUMENTARY EXPLAINER
-                        </p>
-                        <h2 className="mt-2 text-lg sm:text-2xl font-bold text-white max-w-xl leading-snug">
-                          {activeEpisode.title}
-                        </h2>
-                        <p className="mt-2 text-xs sm:text-sm text-slate-300 max-w-lg leading-relaxed">
-                          Render this lesson into a full 60+ minute Marcus &amp; Devon Real-Life Documentary &amp; Animated Explainer .MP4 with multi-cam broadcast studio, 35mm documentary B-roll, live whiteboard diagrams, and synced subtitles — or preview the live 1080p Stage right now.
-                        </p>
-                        <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-                          <button
-                            type="button"
-                            disabled={isCurrentEpisodeBuilding || isCurrentEpisodeQueued}
-                            onClick={() => void handleRender60MinMaster(activeEpisode.id)}
-                            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
-                          >
-                            {isCurrentEpisodeBuilding ? (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                                <span>Rendering 60m .MP4 ({activeJob?.progressPct ?? 0}%)…</span>
-                              </>
-                            ) : isCurrentEpisodeQueued ? (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                                <span>Queued for 60m Render…</span>
-                              </>
-                            ) : (
-                              <>
-                                <Film className="w-4 h-4" />
-                                <span>Render 60-Min HD .MP4</span>
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setStageMode("canvas")}
-                            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-white/25 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
-                          >
-                            <Play className="w-3.5 h-3.5" />
-                            <span>Open 1080p Live Stage</span>
-                          </button>
-                        </div>
-                      </div>
                     </div>
                   )}
                 </div>
+              )}
+            </div>
 
-                {/* Clean Action Strip Below Video */}
-                <div className="px-4 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs text-slate-600 font-mono truncate">
-                    {activeMaster ? (
-                      <>
-                        {activeEpisode.hostLabel} ·{" "}
-                        <span className="font-semibold text-slate-950 tabular-nums">
-                          {formatClock(activeMaster.durationSec)}
-                        </span>{" "}
-                        · {formatMb(activeMaster.sizeBytes)}
-                        {activeMaster.is60MinMaster
-                          ? " · 60+ Min Documentary Film"
-                          : " · 24fps Documentary Explainer"}
-                      </>
+            {/* Unified Clean Player Footer & Transport Bar */}
+            <div className="px-4 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              {isCanvasProductionMode ? (
+                <div className="flex items-center gap-3 flex-1 min-w-[240px]">
+                  <button
+                    type="button"
+                    disabled={isLoadingVoiceover}
+                    onClick={() => void handleTogglePlay()}
+                    className="w-9 h-9 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-60 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                    aria-label={isPlaying ? "Pause lesson" : "Play lesson"}
+                  >
+                    {isLoadingVoiceover ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : isPlaying ? (
+                      <Pause className="w-4 h-4" />
                     ) : (
-                      <>
-                        {activeEpisode.hostLabel} · 60+ Min Documentary Film Ready to Produce
-                      </>
+                      <Play className="w-4 h-4 ml-0.5" />
                     )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {(!activeMaster || !activeMaster.is60MinMaster) && (
-                      <button
-                        type="button"
-                        disabled={isCurrentEpisodeBuilding || isCurrentEpisodeQueued}
-                        onClick={() => void handleRender60MinMaster(activeEpisode.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-60 text-xs font-semibold text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        {isCurrentEpisodeBuilding ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-700" />
-                        ) : (
-                          <Film className="w-3.5 h-3.5 text-amber-700" />
-                        )}
-                        <span>
-                          {isCurrentEpisodeBuilding
-                            ? `Rendering (${activeJob?.progressPct ?? 0}%)`
-                            : activeMaster
-                              ? "Upgrade to 60-Min .MP4"
-                              : "Render 60-Min .MP4"}
-                        </span>
-                      </button>
-                    )}
+                  </button>
 
-                    {activeMaster && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            triggerBrowserDownload(
-                              activeEpisode.audioDownloadUrl,
-                              `roseram-lesson${String(activeEpisode.number).padStart(2, "0")}-${activeEpisode.id}.mp3`
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Volume2 className="w-3.5 h-3.5 text-slate-500" />
-                          <span>Download .MP3</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            triggerBrowserDownload(
-                              activeEpisode.videoDownloadUrl,
-                              `roseram-lesson${String(activeEpisode.number).padStart(2, "0")}-${activeEpisode.id}.mp4`
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-950 hover:bg-slate-800 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>
-                            {activeMaster.is60MinMaster
-                              ? "Download 60-Min .MP4"
-                              : "Download 24fps .MP4"}
-                          </span>
-                        </button>
-                      </>
-                    )}
+                  <input
+                    type="range"
+                    min={0}
+                    max={effectiveDuration}
+                    step={0.5}
+                    value={Math.min(playheadSec, effectiveDuration)}
+                    onChange={(e) => handleSeekGlobalTime(Number(e.target.value), false)}
+                    aria-label="Lesson playback timeline"
+                    className="flex-1 accent-slate-950 cursor-pointer"
+                  />
 
-                    {(mastersState?.runtimeBytes ?? 0) > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void handleClearRuntimeCache()}
-                        title="Clear temporary server-rendered 60m files after downloading"
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Clear Cache ({formatMb(mastersState?.runtimeBytes ?? 0)})</span>
-                      </button>
+                  <span className="text-xs font-mono text-slate-600 tabular-nums shrink-0">
+                    {formatClock(playheadSec)} / {formatClock(effectiveDuration)}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextMuted = !isMuted;
+                      setIsMuted(nextMuted);
+                      if (voiceAudioRef.current) {
+                        voiceAudioRef.current.muted = nextMuted;
+                      }
+                    }}
+                    aria-label={isMuted ? "Unmute audio" : "Mute audio"}
+                    className="p-1.5 rounded-md text-slate-600 hover:text-slate-950 hover:bg-slate-100 cursor-pointer"
+                  >
+                    {isMuted ? (
+                      <VolumeX className="w-4 h-4" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
                     )}
-                  </div>
+                  </button>
                 </div>
-              </div>
-            )}
-
-            {stageMode === "canvas" && (
-              <div className="rounded-xl overflow-hidden border border-slate-200 bg-[#070B12]">
-                <canvas
-                  ref={canvasRef}
-                  width={1920}
-                  height={1080}
-                  className="w-full aspect-video block bg-[#070B12]"
-                />
-                <div className="px-4 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-3 flex-1 min-w-[220px]">
-                    <button
-                      type="button"
-                      onClick={handleToggleCanvasPlay}
-                      className="w-9 h-9 rounded-lg bg-slate-950 hover:bg-slate-800 text-white flex items-center justify-center shrink-0 cursor-pointer"
-                      aria-label={canvasPlaying ? "Pause" : "Play"}
-                    >
-                      {canvasPlaying ? (
-                        <Pause className="w-4 h-4" />
-                      ) : (
-                        <Play className="w-4 h-4 ml-0.5" />
-                      )}
-                    </button>
-                    <input
-                      type="range"
-                      min={0}
-                      max={effectiveDuration}
-                      step={0.1}
-                      value={canvasTime}
-                        onChange={(e) => {
-                        const t = Number(e.target.value);
-                        canvasTimeRef.current = t;
-                        setCanvasTime(t);
-                        if (canvasAudioRef.current) {
-                          canvasAudioRef.current.currentTime = t;
-                        }
-                        drawFrame(t);
-                      }}
-                      aria-label="Playback position"
-                      className="flex-1 accent-slate-950 cursor-pointer"
-                    />
-                    <span className="text-xs font-mono text-slate-600 tabular-nums shrink-0">
-                      {formatClock(canvasTime)} / {formatClock(effectiveDuration)}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2 text-xs font-mono text-slate-500">
-                    <span>60 FPS Documentary &amp; Animated Explainer Stage</span>
-                  </div>
+              ) : (
+                <div className="text-xs text-slate-600 font-mono truncate">
+                  {activeEpisode.hostLabel} · 1080p HD ·{" "}
+                  <span className="font-semibold text-slate-950 tabular-nums">
+                    {formatClock(effectiveDuration)}
+                  </span>
                 </div>
-              </div>
-            )}
+              )}
 
-            {stageMode === "studio" && (
-              <div className="rounded-xl border border-slate-200 bg-white p-6">
-                <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-slate-200">
-                  <div>
-                    <h2 className="text-base font-bold text-slate-950">
-                      Dual-Host Screenplay &amp; Studio Voice Producer
-                    </h2>
-                    <p className="mt-1 text-xs text-slate-500">
-                      Edit any line or delivery direction (supports vocal cues like &lt;laugh&gt;, &lt;breath&gt;, |yeah|), re-synthesize genuine dual-host audio, and export a fresh 1080p MP4.
-                    </p>
-                  </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {activeDriveEmbed && (
+                  <a
+                    href={activeDriveEmbed.viewUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-800 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Open in Drive</span>
+                  </a>
+                )}
+
+                {(activeDriveEmbed || activePlayableVideoUrl) && (
                   <button
                     type="button"
                     onClick={() =>
-                      setDialogueByEp((prev) => ({
-                        ...prev,
-                        [activeEpisode.id]: activeEpisode.dialogue.map((d) => ({
-                          ...d,
-                        })),
-                      }))
+                      triggerBrowserDownload(
+                        activeDriveEmbed?.downloadUrl ??
+                          activeExternalUrl ??
+                          activeEpisode.videoDownloadUrl,
+                        `roseram-lesson${String(activeEpisode.number).padStart(2, "0")}-${activeEpisode.id}-1080p.mp4`
+                      )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-950 hover:bg-slate-800 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Reset Script</span>
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download .MP4</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowDriveDrawer((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  <span>
+                    {driveHostedCount > 0 ? `Drive (${driveHostedCount}/36)` : "Drive"}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Optional Creator Google Drive Drawer (Closed by Default) */}
+            {showDriveDrawer && (
+              <div className="px-4 py-4 bg-slate-50 border-t border-slate-200 space-y-3.5">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="text-xs font-bold text-slate-950">
+                    Google Drive 1080p Video Hosting ({driveHostedCount}/36 Embedded)
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowDriveDrawer(false)}
+                    className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                    aria-label="Close Google Drive drawer"
+                  >
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
 
-                {/* Host Voice & Edition Theme Controls */}
-                <div className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Marcus (Lead Host Voice)
-                    </label>
-                    <select
-                      value={hostAVoice}
-                      onChange={(e) => setHostAVoice(e.target.value)}
-                      className="w-full text-xs bg-[#F8F9FB] border border-slate-200 rounded-md px-3 py-2 text-slate-900"
-                    >
-                      {VOICE_OPTIONS.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label}
-                        </option>
-                      ))}
-                    </select>
+                {driveNotice && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                    {driveNotice}
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Devon (Co-Host Voice)
-                    </label>
-                    <select
-                      value={hostBVoice}
-                      onChange={(e) => setHostBVoice(e.target.value)}
-                      className="w-full text-xs bg-[#F8F9FB] border border-slate-200 rounded-md px-3 py-2 text-slate-900"
-                    >
-                      {VOICE_OPTIONS.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label}
-                        </option>
-                      ))}
-                    </select>
+                )}
+                {driveError && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 flex items-center justify-between gap-3">
+                    <span>{driveError}</span>
+                    {!driveToken && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGoogleDriveSignIn()}
+                        className="text-xs font-semibold underline shrink-0 cursor-pointer"
+                      >
+                        Sign in again
+                      </button>
+                    )}
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600 mb-1">
-                      Visual Book-Cloth Palette
-                    </label>
-                    <select
-                      value={activeThemeId}
-                      onChange={(e) =>
-                        setThemeByEp((prev) => ({
-                          ...prev,
-                          [activeEpisode.id]: e.target
-                            .value as TrainingVisualThemeId,
-                        }))
-                      }
-                      className="w-full text-xs bg-[#F8F9FB] border border-slate-200 rounded-md px-3 py-2 text-slate-900"
-                    >
-                      {SUITE_THEME_OPTIONS.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
+                )}
 
-                {/* Editable Screenplay Turns */}
-                <div className="mt-5 space-y-4">
-                  {activeDialogue.map((turn, idx) => (
-                    <div
-                      key={idx}
-                      className="pt-4 border-t border-slate-100 first:border-t-0 first:pt-0"
+                {isCheckingDriveAuth ? (
+                  <div className="p-3 rounded-lg border border-slate-200 bg-white flex items-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Checking Google Drive connection…</span>
+                  </div>
+                ) : !driveToken ? (
+                  <div className="p-3.5 rounded-lg border border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-xs text-slate-600 max-w-lg">
+                      Sign in with Google to produce &amp; upload 1080p .MP4 lessons to your{" "}
+                      <span className="font-mono font-semibold text-slate-900">
+                        Roseram Academy 1080p Masters
+                      </span>{" "}
+                      Google Drive folder and embed them automatically.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isDriveSigningIn}
+                      onClick={() => void handleGoogleDriveSignIn()}
+                      className="inline-flex items-center gap-2.5 px-4 py-2 rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold text-slate-800 shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                        <span className="text-xs font-mono font-bold text-slate-900">
-                          {String(idx + 1).padStart(2, "0")}. {turn.speaker}
-                        </span>
-                        <input
-                          type="text"
-                          value={turn.style}
-                          onChange={(e) =>
-                            handleUpdateTurn(idx, { style: e.target.value })
-                          }
-                          aria-label={`${turn.speaker} delivery direction`}
-                          className="flex-1 max-w-md text-xs text-slate-500 bg-[#F8F9FB] border border-slate-200 rounded px-2.5 py-1 focus:outline-none focus:border-slate-400"
-                        />
+                      {isDriveSigningIn ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-slate-600" />
+                      ) : (
+                        <svg
+                          version="1.1"
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 48 48"
+                          className="w-4 h-4 shrink-0"
+                        >
+                          <path
+                            fill="#EA4335"
+                            d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                          />
+                          <path
+                            fill="#4285F4"
+                            d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                          />
+                          <path
+                            fill="#FBBC05"
+                            d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                          />
+                          <path
+                            fill="#34A853"
+                            d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                          />
+                        </svg>
+                      )}
+                      <span>
+                        {isDriveSigningIn ? "Connecting…" : "Sign in with Google"}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="p-3.5 rounded-lg border border-slate-200 bg-white space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900">
+                        {driveUser?.email || driveUser?.displayName || "Connected"}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {remainingUnpublishedSlugs.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={isJobRunning}
+                            onClick={() =>
+                              void requestDriveBatchPublish(
+                                remainingUnpublishedSlugs,
+                                `All ${remainingUnpublishedSlugs.length} Remaining Lessons`
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-950 hover:bg-slate-800 disabled:opacity-60 text-xs font-semibold text-white cursor-pointer"
+                          >
+                            {isJobRunning ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-300" />
+                            ) : (
+                              <CloudUpload className="w-3.5 h-3.5 text-emerald-300" />
+                            )}
+                            <span>
+                              Upload &amp; Embed All ({remainingUnpublishedSlugs.length})
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isSyncingDrive}
+                          onClick={() => void syncDriveLibrary(driveToken)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${isSyncingDrive ? "animate-spin" : ""}`}
+                          />
+                          <span>Sync</span>
+                        </button>
+                        {driveFolderUrl && (
+                          <a
+                            href={driveFolderUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-800"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-slate-500" />
+                            <span>Folder</span>
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleGoogleDriveSignOut()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          <span>Sign out</span>
+                        </button>
                       </div>
-                      <textarea
-                        rows={2}
-                        value={turn.text}
-                        onChange={(e) =>
-                          handleUpdateTurn(idx, { text: e.target.value })
-                        }
-                        className="w-full text-sm text-slate-800 bg-[#F8F9FB] border border-slate-200 rounded-lg px-3 py-2 leading-relaxed focus:outline-none focus:border-slate-400"
-                      />
                     </div>
-                  ))}
-                </div>
 
-                {/* Production Controls */}
-                <div className="mt-6 pt-5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <button
-                      type="button"
-                      disabled={isSynthesizing}
-                      onClick={handleSynthesizeDualHost}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-50 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Mic className="w-3.5 h-3.5" />
-                      <span>
-                        {isSynthesizing
-                          ? "Recording Dual-Host Audio…"
-                          : "Re-Synthesize Dual-Host Audio"}
-                      </span>
-                    </button>
+                    {activeDriveEmbed && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+                        <span className="font-mono text-slate-700 truncate">
+                          Embedded: {activeDriveEmbed.name}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={deletingDriveFileId === activeDriveEmbed.fileId}
+                          onClick={() =>
+                            setDriveConfirmAction({
+                              kind: "delete",
+                              slug: activeEpisode.id,
+                              episodeNumber: activeEpisode.number,
+                              fileId: activeDriveEmbed.fileId,
+                              fileName: activeDriveEmbed.name,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-semibold cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Remove</span>
+                        </button>
+                      </div>
+                    )}
 
-                    <button
-                      type="button"
-                      disabled={isRenderingMp4 || isSynthesizing}
-                      onClick={handleRenderCustomMp4}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Film className="w-3.5 h-3.5 text-slate-600" />
-                      <span>
-                        {isRenderingMp4
-                          ? "Encoding 1080p MP4…"
-                          : "Export Custom 1080p .MP4"}
-                      </span>
-                    </button>
+                    {!activeDriveEmbed && activeMaster && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+                        <span className="text-slate-600">
+                          Local 1080p master ready ({formatMb(activeMaster.sizeBytes)})
+                        </span>
+                        <button
+                          type="button"
+                          disabled={uploadingDriveSlug === activeEpisode.id}
+                          onClick={() =>
+                            setDriveConfirmAction({
+                              kind: "upload",
+                              slug: activeEpisode.id,
+                              episodeNumber: activeEpisode.number,
+                              lessonTitle: activeEpisode.title,
+                              sizeBytes: activeMaster.sizeBytes,
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-800 hover:bg-emerald-900 text-xs font-semibold text-white cursor-pointer"
+                        >
+                          <CloudUpload className="w-3.5 h-3.5" />
+                          <span>Upload Lesson {String(activeEpisode.number).padStart(2, "0")}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
+                )}
 
-                  {customAudio && (
-                    <audio
-                      controls
-                      src={customAudio.audioUrl}
-                      className="h-9 max-w-xs"
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-mono text-slate-600 mb-1">
+                      Paste Google Drive Link (Lesson {String(activeEpisode.number).padStart(2, "0")})
+                    </label>
+                    <input
+                      type="url"
+                      value={externalLessonUrls[activeEpisode.id] || ""}
+                      onChange={(e) => saveExternalLessonUrl(activeEpisode.id, e.target.value)}
+                      placeholder="https://drive.google.com/file/d/.../view"
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-500 font-mono"
                     />
-                  )}
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-mono text-slate-600 mb-1">
+                      Optional Video CDN Base URL
+                    </label>
+                    <input
+                      type="url"
+                      value={externalHostBaseUrl}
+                      onChange={(e) => saveExternalBaseUrl(e.target.value)}
+                      placeholder="https://cdn.roseram.com/suite-videos"
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-500 font-mono"
+                    />
+                  </div>
                 </div>
-
-                {studioStatus && (
-                  <p className="mt-3 text-xs font-medium text-emerald-800">
-                    {studioStatus}
-                  </p>
-                )}
-                {studioError && (
-                  <p className="mt-3 text-xs font-medium text-rose-700">
-                    {studioError}
-                  </p>
-                )}
               </div>
             )}
           </div>
 
-          {/* Documentary & Animated Explainer Scene Scrubber Strip */}
-          <div className="mt-6 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-            {filmStoryboard.shots.slice(0, 12).map((sh, idx) => (
-              <button
-                key={`${activeEpisode.id}-shot-${idx}`}
-                type="button"
-                onClick={() => handleSeekBeat(idx)}
-                className="text-left p-3 rounded-lg border border-slate-200 bg-white hover:border-slate-400 transition-colors cursor-pointer"
-              >
-                <div className="text-[11px] font-mono text-slate-500 tabular-nums truncate">
-                  {String(idx + 1).padStart(2, "0")} · {formatClock(sh.startSec)}
+          {/* Mandatory Confirmation Dialog for Mutating / Destructive Google Drive Actions */}
+          {driveConfirmAction && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+            >
+              <div className="w-full max-w-md rounded-xl bg-white border border-slate-200 shadow-xl p-5 space-y-4">
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`p-2 rounded-lg shrink-0 ${
+                      driveConfirmAction.kind === "delete"
+                        ? "bg-rose-50 text-rose-700"
+                        : "bg-emerald-50 text-emerald-800"
+                    }`}
+                  >
+                    {driveConfirmAction.kind === "delete" ? (
+                      <AlertTriangle className="w-5 h-5" />
+                    ) : (
+                      <CloudUpload className="w-5 h-5" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-slate-950">
+                      {driveConfirmAction.kind === "delete"
+                        ? "Delete video from Google Drive?"
+                        : driveConfirmAction.kind === "batch-publish"
+                          ? `Produce & embed ${driveConfirmAction.slugs.length} lesson${driveConfirmAction.slugs.length === 1 ? "" : "s"} on Google Drive?`
+                          : "Upload 1080p lesson to Google Drive?"}
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                      {driveConfirmAction.kind === "delete" ? (
+                        <>
+                          Permanently delete{" "}
+                          <span className="font-mono font-semibold text-slate-900">
+                            {driveConfirmAction.fileName}
+                          </span>{" "}
+                          from your Google Drive and remove its embedded player? This cannot be undone.
+                        </>
+                      ) : driveConfirmAction.kind === "batch-publish" ? (
+                        <>
+                          Produce{" "}
+                          <span className="font-semibold text-slate-950">
+                            {driveConfirmAction.slugs.length} full 1920×1080 HD lessons
+                          </span>{" "}
+                          with studio voiceovers, upload them into{" "}
+                          <span className="font-mono font-semibold text-slate-900">
+                            Roseram Academy 1080p Masters
+                          </span>{" "}
+                          on Google Drive with link-view sharing, and embed them automatically?
+                        </>
+                      ) : (
+                        <>
+                          Upload Lesson{" "}
+                          {String(driveConfirmAction.episodeNumber).padStart(2, "0")} (
+                          {formatMb(driveConfirmAction.sizeBytes)}) to Google Drive and enable embedded playback?
+                        </>
+                      )}
+                    </p>
+                  </div>
                 </div>
-                <p className="mt-1 text-xs font-semibold text-slate-900 line-clamp-1 leading-snug">
-                  {sh.actLabel}
-                </p>
-                <p className="mt-0.5 text-[11px] text-slate-500 line-clamp-1">
-                  {sh.diagramTitle || sh.overlayHeadline || sh.lowerThirdName || sh.slamLines?.join(" ")}
-                </p>
-              </button>
-            ))}
+
+                {(driveConfirmAction.kind === "upload" ||
+                  driveConfirmAction.kind === "batch-publish") && (
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={clearLocalAfterDriveUpload}
+                      onChange={(e) => setClearLocalAfterDriveUpload(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    <span>
+                      Auto-clear temporary local .MP4 after Google Drive confirms upload
+                    </span>
+                  </label>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setDriveConfirmAction(null)}
+                    className="px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void executeConfirmedDriveAction()}
+                    className={`px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer ${
+                      driveConfirmAction.kind === "delete"
+                        ? "bg-rose-700 hover:bg-rose-800"
+                        : "bg-slate-950 hover:bg-slate-800"
+                    }`}
+                  >
+                    {driveConfirmAction.kind === "delete"
+                      ? "Delete from Drive"
+                      : driveConfirmAction.kind === "batch-publish"
+                        ? `Start Upload (${driveConfirmAction.slugs.length})`
+                        : "Confirm Upload"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 12 Full Masterclass Chapters (60+ Minutes · Zero-Duplicate Case Studies) */}
+          <div className="mt-6 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+            {(chaptersManifest && chaptersManifest.slug === activeEpisode.id
+              ? chaptersManifest.chapters
+              : Array.from({ length: 12 }, (_, idx) => {
+                  const shot = filmStoryboard.shots[idx * 4];
+                  return {
+                    index: idx,
+                    beatLabel: `CH ${String(idx + 1).padStart(2, "0")}`,
+                    title: shot?.actLabel || `Chapter ${idx + 1}`,
+                    startSec: Math.round((effectiveDuration / 12) * idx),
+                    caseStudy: shot?.caseStudy,
+                  };
+                })
+            ).map((ch, idx) => {
+              const isCurrentCh = idx === activeChapterIdx;
+              return (
+                <button
+                  key={`${activeEpisode.id}-ch-${idx}`}
+                  type="button"
+                  onClick={() => handleSeekChapter(idx)}
+                  className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
+                    isCurrentCh
+                      ? "border-slate-950 bg-slate-950 text-white"
+                      : "border-slate-200 bg-white hover:border-slate-400 text-slate-900"
+                  }`}
+                >
+                  <div
+                    className={`text-[11px] font-mono tabular-nums truncate ${
+                      isCurrentCh ? "text-amber-300" : "text-slate-500"
+                    }`}
+                  >
+                    {ch.beatLabel} · {formatClock(ch.startSec)}
+                  </div>
+                  <p
+                    className={`mt-1 text-xs font-semibold line-clamp-1 leading-snug ${
+                      isCurrentCh ? "text-white" : "text-slate-900"
+                    }`}
+                  >
+                    {ch.caseStudy?.operatorName || ch.title}
+                  </p>
+                  <p
+                    className={`mt-0.5 text-[11px] line-clamp-1 ${
+                      isCurrentCh ? "text-slate-300" : "text-slate-500"
+                    }`}
+                  >
+                    {ch.caseStudy
+                      ? `${ch.caseStudy.city} · ${ch.caseStudy.measurableResult}`
+                      : ch.title}
+                  </p>
+                </button>
+              );
+            })}
           </div>
 
-          {/* Editorial Lesson Playbook & Tier Edition Showcase (Whitespace + Hairlines, No Nested Boxes) */}
+          {/* Editorial Lesson Playbook & Edition Showcase */}
           <div className="mt-10 pt-8 border-t border-slate-200 grid grid-cols-1 lg:grid-cols-12 gap-10">
-            {/* Left: Core Truth, Action Drill, Implementation Prompt */}
             <div className="lg:col-span-7 space-y-7">
               <div>
-                <h2 className="text-xs font-mono text-slate-500">
-                  Core Principle
-                </h2>
+                <h2 className="text-xs font-mono text-slate-500">Core Principle</h2>
                 <p className="mt-2 text-lg font-semibold text-slate-950 leading-snug">
                   {activeEpisode.coreTruth}
                 </p>
@@ -1952,9 +2370,7 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
               </div>
 
               <div className="pt-6 border-t border-slate-200">
-                <h3 className="text-xs font-mono text-slate-500">
-                  Field Action Drill
-                </h3>
+                <h3 className="text-xs font-mono text-slate-500">Field Action Drill</h3>
                 <p className="mt-2 text-sm text-slate-800 leading-relaxed">
                   {activeEpisode.actionDrill}
                 </p>
@@ -1989,7 +2405,6 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
               </div>
             </div>
 
-            {/* Right: Luxury Book-Cloth Edition Card */}
             <div className="lg:col-span-5">
               <div className="rounded-xl overflow-hidden border border-slate-200 bg-white">
                 <div
@@ -1998,8 +2413,7 @@ export const RoseramSuiteStudio: React.FC<RoseramSuiteStudioProps> = ({
                 >
                   <img
                     src={
-                      SUITE_COVER_IMAGES[activeTier.id] ||
-                      activeTier.coverAssetPath
+                      SUITE_COVER_IMAGES[activeTier.id] || activeTier.coverAssetPath
                     }
                     alt={`${activeTier.name} — ${activeTier.editionFinish}`}
                     referrerPolicy="no-referrer"

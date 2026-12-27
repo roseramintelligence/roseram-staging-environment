@@ -1,5 +1,5 @@
-import type { TrainingScene, TrainingVisualThemeId } from "../lib/trainingVideoRenderer";
-import type { SuiteDialogueTurn, SuiteTierId } from "./roseramSuiteCatalog";
+import type { TrainingScene, TrainingVisualThemeId } from "../lib/trainingVideoRenderer.ts";
+import type { SuiteDialogueTurn, SuiteTierId } from "./roseramSuiteCatalog.ts";
 
 export interface SuiteEpisodeSeed {
   id: string;

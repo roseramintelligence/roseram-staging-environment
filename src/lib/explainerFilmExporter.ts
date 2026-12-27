@@ -82,14 +82,18 @@ export async function renderExplainerFilmMp4(params: {
   } = params;
 
   const isLongForm = totalDurationSec > 300;
-  const width = params.width ?? (isLongForm ? 960 : 1280);
-  const height = params.height ?? (isLongForm ? 540 : 720);
-  const fps = params.fps ?? (isLongForm ? 2 : 24);
-  const crf = params.crf ?? (isLongForm ? 32 : 26);
+  // Uncompromised Full 1080p HD Cinema quality for Google Drive / external cloud hosting
+  const width = params.width ?? 1920;
+  const height = params.height ?? 1080;
+  const fps = params.fps ?? (isLongForm ? 6 : 24);
+  const crf = params.crf ?? (isLongForm ? 21 : 19);
 
   const assets = await loadDocAssetsForEpisode(episode.tierId);
 
-  onProgress?.(85, `Syncing real Marcus & Devon voice energy (${fps} FPS Documentary Explainer)…`);
+  onProgress?.(
+    85,
+    `Syncing Marcus & Devon broadcast audio (${width}×${height} Full HD · ${fps} FPS Cinema Explainer)…`
+  );
   const rmsEnvelope = await extractAudioRmsEnvelope(audioPath, fps, totalDurationSec);
   const { shots, captions } = buildExplainerFilmStoryboard(episode, totalDurationSec);
 
@@ -104,18 +108,18 @@ export async function renderExplainerFilmMp4(params: {
           cacheCanvas,
           cacheCtx: cacheCanvas.getContext("2d") as unknown as UniversalCanvas2D,
           settledShotIdx: -1,
-          settleAfterSec: 2.5,
+          settleAfterSec: 5.5,
         }
       : undefined;
 
   const audioArgs = audioBitrate
-    ? ["-c:a", "aac", "-b:a", audioBitrate, "-ar", "22050", "-ac", "1"]
+    ? ["-c:a", "aac", "-b:a", audioBitrate, "-ar", "48000", "-ac", "2"]
     : ["-c:a", "copy"];
 
   const ffmpegArgs = [
     "-y",
     "-threads",
-    "1",
+    "2",
     "-v",
     "error",
     "-f",
@@ -137,15 +141,13 @@ export async function renderExplainerFilmMp4(params: {
     "-c:v",
     "libx264",
     "-profile:v",
-    "main",
+    "high",
     "-level",
-    "3.1",
-    "-bf",
-    "0",
+    "4.1",
     "-pix_fmt",
     "yuv420p",
     "-g",
-    String(isLongForm ? fps * 120 : fps * 4),
+    String(isLongForm ? fps * 10 : fps * 2),
     "-crf",
     String(crf),
     "-preset",
@@ -247,18 +249,36 @@ export async function renderExplainerPosterJpg(
   const totalDur = Math.max(123, episode.durationSec);
   const { shots, captions } = buildExplainerFilmStoryboard(episode, totalDur);
 
-  // Pick a vivid 35mm Documentary B-Roll or Broadcast Studio frame unique to each lesson!
-  const visualShots = shots.filter(
-    (sh) =>
-      sh.kind === "doc-broll-story" ||
-      sh.kind === "studio-host-cam" ||
-      sh.kind === "edition-showcase-cinema"
-  );
-  const targetShot =
-    visualShots.length > 0
-      ? visualShots[(episode.number - 1) % visualShots.length]
-      : shots[2] ?? shots[0];
-  const sampleT = targetShot.startSec + Math.min(2.8, (targetShot.endSec - targetShot.startSec) * 0.48);
+  // Guarantee every single lesson (1..36) gets a visually distinct hero poster
+  // rotating across its unique documentary B-roll, unique whiteboard diagram,
+  // luxury edition showcase, and varied studio camera angles (never duplicating L1 vs L6).
+  const brollShots = shots.filter((sh) => sh.kind === "doc-broll-story");
+  const diagramShots = shots.filter((sh) => sh.kind === "whiteboard-explainer");
+  const studioShots = shots.filter((sh) => sh.kind === "studio-host-cam");
+  const editionShots = shots.filter((sh) => sh.kind === "edition-showcase-cinema");
+
+  const n = episode.number;
+  let targetShot = shots[2] ?? shots[0];
+  const bucket = (n - 1) % 4;
+  if (bucket === 0 && brollShots.length > 0) {
+    targetShot = brollShots[(n * 3) % brollShots.length];
+  } else if (bucket === 1 && diagramShots.length > 0) {
+    targetShot = diagramShots[(n * 5) % diagramShots.length];
+  } else if (bucket === 2 && studioShots.length > 0) {
+    targetShot = studioShots[(n * 7) % studioShots.length];
+  } else if (editionShots.length > 0) {
+    targetShot = editionShots[0];
+  } else if (brollShots.length > 0) {
+    targetShot = brollShots[n % brollShots.length];
+  }
+
+  // Sample well into the shot so diagrams are fully drawn & motion frames are crisp
+  const sampleT =
+    targetShot.startSec +
+    Math.min(
+      targetShot.kind === "whiteboard-explainer" ? 6.5 : 3.2,
+      (targetShot.endSec - targetShot.startSec) * 0.68
+    );
 
   renderExplainerFilmFrame({
     ctx,
@@ -273,7 +293,7 @@ export async function renderExplainerPosterJpg(
     assets,
   });
 
-  const jpgBuf = await canvas.encode("jpeg", 84);
+  const jpgBuf = await canvas.encode("jpeg", 72);
   await fs.writeFile(outputJpgPath, jpgBuf);
 }
 

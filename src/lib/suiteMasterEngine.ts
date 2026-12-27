@@ -5,6 +5,7 @@ import os from "os";
 import path from "path";
 import { fileURLToPath } from "url";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
+import { GoogleGenAI } from "@google/genai";
 import { geminiGenerateContent } from "./geminiRestClient.ts";
 import type { TrainingScene } from "./trainingVideoRenderer.ts";
 import {
@@ -20,6 +21,14 @@ import {
   ROSERAM_SUITE_TIERS,
   type SuiteEpisode,
 } from "../data/roseramSuiteCatalog.ts";
+import {
+  readPublishedDriveEmbeds,
+  uploadMp4ToGoogleDrive,
+} from "./googleDriveServer.ts";
+import {
+  getUniqueCaseExample,
+  type UniqueCaseExample,
+} from "./uniqueCaseLibrary.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,6 +36,9 @@ const WORKSPACE_ROOT = path.resolve(__dirname, "../..");
 const PUBLIC_ASSETS_DIR = path.join(WORKSPACE_ROOT, "public/assets");
 const DIST_ASSETS_DIR = path.join(WORKSPACE_ROOT, "dist/assets");
 const RUNTIME_SUITE_60M_DIR = path.join(os.tmpdir(), "roseram-suite-60m");
+const STUDIO_60M_CHAPTER_CACHE_DIR = path.join(os.tmpdir(), "roseram-60m-studio-v4");
+// Pure linear resampling + gentle sub-bass rumble filter ONLY — ZERO afftdn, ZERO dynaudnorm, ZERO single-pass loudnorm!
+const PURE_STUDIO_AF = "aresample=resampler=soxr:precision=28:osr=48000,highpass=f=55";
 
 export interface SuiteMasterRecord {
   slug: string;
@@ -45,12 +57,21 @@ export interface SuiteMasterJobStatus {
   episodeNumber: number;
   tierName: string;
   lessonTitle: string;
-  status: "idle" | "scripting" | "synthesizing" | "rendering" | "done" | "error";
+  status:
+    | "idle"
+    | "scripting"
+    | "synthesizing"
+    | "rendering"
+    | "uploading"
+    | "done"
+    | "error";
   phaseLabel: string;
   progressPct: number;
   error?: string;
   durationSec?: number;
   sizeBytes?: number;
+  drivePublishMode?: boolean;
+  driveAuthExpired?: boolean;
   updatedAt: string;
 }
 
@@ -58,6 +79,11 @@ let activeSuiteJob: SuiteMasterJobStatus | null = null;
 let pendingQueue: string[] = [];
 let isProcessingQueue = false;
 let cancelRequested = false;
+// Strict in-memory token held ONLY for the duration of an active confirmed Drive publish batch
+let activeDrivePublishConfig: {
+  token: string;
+  clearLocalAfterUpload: boolean;
+} | null = null;
 
 // Cache ffprobe duration lookups by path+mtime so status polling stays instant (<1ms)
 const durationCache = new Map<string, number>();
@@ -158,12 +184,15 @@ export function getSuiteMastersState() {
     }
   }
 
+  const driveEmbeds = readPublishedDriveEmbeds();
   return {
     totalEpisodes: ROSERAM_SUITE_EPISODES.length,
     ready60MinCount,
     readyPreviewCount,
+    driveHostedCount: Object.keys(driveEmbeds).length,
     runtimeBytes,
     records,
+    driveEmbeds,
     activeJob: activeSuiteJob,
     queue: [...pendingQueue],
   };
@@ -231,7 +260,59 @@ function runCommandAsync(cmd: string, args: string[]): Promise<void> {
   });
 }
 
-async function synthesizeDualHostTurnMp3(
+let _suiteAudioAi: GoogleGenAI | null = null;
+function getSuiteAudioAi(): GoogleGenAI | null {
+  if (!process.env.GEMINI_API_KEY) return null;
+  if (!_suiteAudioAi) {
+    _suiteAudioAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return _suiteAudioAi;
+}
+
+const CHARISMATIC_MARCUS_STYLE =
+  "Crystal-clear studio condenser microphone, zero background noise, deeply charismatic founder-mentor speaking with contagious enthusiasm, warm humor, magnetic conviction, and crisp diction";
+const CHARISMATIC_DEVON_STYLE =
+  "Crystal-clear studio condenser microphone, zero background noise, fired-up sharp charismatic co-host speaking with genuine excitement, bright personality, playful studio banter, and crisp diction";
+
+async function transcodeWavBufToCleanMp3(wavBuf: Buffer): Promise<Buffer> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "roseram-turn-"));
+  try {
+    const inWav = path.join(tmpDir, "in.wav");
+    const outMp3 = path.join(tmpDir, "out.mp3");
+    await fs.writeFile(inWav, wavBuf);
+    await runCommandAsync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      inWav,
+      "-af",
+      PURE_STUDIO_AF,
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "192k",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      outMp3,
+    ]);
+    return await fs.readFile(outMp3);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function synthesizeSingleTurnFallbackMp3(
   speaker: "Marcus" | "Devon",
   text: string
 ): Promise<Buffer> {
@@ -239,19 +320,61 @@ async function synthesizeDualHostTurnMp3(
   if (!spoken) {
     throw new Error("Empty turn text");
   }
-  // Marcus: Bold, commanding, energetic founder (AndrewNeural -> GuyNeural fallback)
-  // Devon: Ultra-natural, sharp, energetic co-host (BrianMultilingualNeural -> SteffanNeural fallback)
+
+  const ai = getSuiteAudioAi();
+  if (ai) {
+    const voice = speaker === "Devon" ? "Puck" : "Fenrir";
+    const style =
+      speaker === "Devon" ? CHARISMATIC_DEVON_STYLE : CHARISMATIC_MARCUS_STYLE;
+
+    try {
+      const liteRes = await ai.interactions.create({
+        model: "gemini-3.8-flash-lite-tts",
+        input: [
+          {
+            type: "text" as const,
+            text: spoken.slice(0, 1400),
+            annotations: [
+              {
+                type: "speech_metadata" as const,
+                style,
+              },
+            ],
+          },
+        ] as never,
+        response_format: { type: "audio" },
+        generation_config: {
+          speech_config: [{ language: "en-US", voice }] as never,
+        },
+        store: false,
+      });
+
+      const liteAudio = (
+        liteRes as unknown as { output_audio?: { data?: string } }
+      ).output_audio;
+      if (liteAudio?.data) {
+        const wavBuf = Buffer.from(liteAudio.data, "base64");
+        if (wavBuf.length > 2000) {
+          return await transcodeWavBufToCleanMp3(wavBuf);
+        }
+      }
+    } catch {
+      // Fall through to clean non-clipping Edge Neural fallback
+    }
+  }
+
+  // Fallback (non-clipping 0% volume gain so there is zero static or distortion)
   const candidates =
     speaker === "Devon"
       ? [
-          { voice: "en-US-BrianMultilingualNeural", opts: { volume: "+10%" } },
-          { voice: "en-US-SteffanNeural", opts: { volume: "+10%" } },
-          { voice: "en-US-GuyNeural", opts: { volume: "+10%" } },
+          { voice: "en-US-BrianMultilingualNeural", opts: { rate: "+4%", pitch: "+2Hz", volume: "+0%" } },
+          { voice: "en-US-SteffanNeural", opts: { rate: "+4%", pitch: "+2Hz", volume: "+0%" } },
+          { voice: "en-US-GuyNeural", opts: { rate: "+3%", pitch: "+1Hz", volume: "+0%" } },
         ]
       : [
-          { voice: "en-US-AndrewNeural", opts: { volume: "+10%" } },
-          { voice: "en-US-GuyNeural", opts: { volume: "+10%" } },
-          { voice: "en-US-ChristopherNeural", opts: { volume: "+10%" } },
+          { voice: "en-US-AndrewMultilingualNeural", opts: { rate: "+3%", pitch: "+1Hz", volume: "+0%" } },
+          { voice: "en-US-AndrewNeural", opts: { rate: "+3%", pitch: "+1Hz", volume: "+0%" } },
+          { voice: "en-US-ChristopherNeural", opts: { rate: "+2%", pitch: "+0Hz", volume: "+0%" } },
         ];
 
   for (let attempt = 0; attempt < 6; attempt++) {
@@ -293,6 +416,126 @@ async function synthesizeDualHostTurnMp3(
   throw new Error("Dual-host neural synthesis failed");
 }
 
+/**
+ * Synthesizes a multi-turn Marcus & Devon conversational block in a SINGLE
+ * flagship `gemini-3.8-flash-tts` call (always passing BOTH speakers so the
+ * 2-speaker API requirement succeeds 100% of the time with zero static, authentic
+ * dual-host warmth, natural pacing, and magnetic charisma!).
+ */
+async function synthesizeDualHostBatchMp3(turns: DualHostTurn[]): Promise<Buffer> {
+  const validTurns = turns
+    .map((t) => ({
+      speaker: t.speaker,
+      rawSpoken: applyBrandPronunciation(t.text).trim().slice(0, 1200),
+      spoken: sanitizeSpokenText(t.text).slice(0, 1200),
+    }))
+    .filter((t) => t.spoken.length > 0);
+
+  if (validTurns.length === 0) {
+    throw new Error("Empty dual-host batch");
+  }
+
+  const ai = getSuiteAudioAi();
+  if (ai) {
+    try {
+      const input = validTurns.map((t, idx) => ({
+        type: "text" as const,
+        text: `${t.speaker}: ${idx === 0 && !t.rawSpoken.includes("<breath>") ? `<breath> ${t.rawSpoken}` : t.rawSpoken}`,
+        annotations: [
+          {
+            type: "speech_metadata" as const,
+            speaker: t.speaker,
+            style:
+              t.speaker === "Devon"
+                ? CHARISMATIC_DEVON_STYLE
+                : CHARISMATIC_MARCUS_STYLE,
+          },
+        ],
+      }));
+
+      const interaction = await ai.interactions.create({
+        model: "gemini-3.8-flash-tts",
+        input: input as never,
+        response_format: { type: "audio" },
+        generation_config: {
+          speech_config: {
+            speakers: [
+              { speaker: "Marcus", voice: "Fenrir" },
+              { speaker: "Devon", voice: "Puck" },
+            ],
+          } as never,
+        },
+        store: false,
+      });
+
+      const outAudio = (
+        interaction as unknown as { output_audio?: { data?: string } }
+      ).output_audio;
+      if (outAudio?.data) {
+        const wavBuf = Buffer.from(outAudio.data, "base64");
+        if (wavBuf.length > 4000) {
+          return await transcodeWavBufToCleanMp3(wavBuf);
+        }
+      }
+    } catch (err) {
+      console.warn(
+        "[Studio Batch TTS] gemini-3.8-flash-tts batch fallback:",
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
+  // Fallback: synthesize each turn individually and stitch cleanly with pure studio resampling
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "roseram-batch-fb-"));
+  try {
+    const files: string[] = [];
+    for (let i = 0; i < validTurns.length; i++) {
+      const buf = await synthesizeSingleTurnFallbackMp3(
+        validTurns[i].speaker,
+        validTurns[i].spoken
+      );
+      const p = path.join(tmpDir, `t_${String(i).padStart(2, "0")}.mp3`);
+      await fs.writeFile(p, buf);
+      files.push(p);
+    }
+    if (files.length === 1) {
+      return await fs.readFile(files[0]);
+    }
+    const listPath = path.join(tmpDir, "list.txt");
+    await fs.writeFile(
+      listPath,
+      files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join("\n"),
+      "utf8"
+    );
+    const outMp3 = path.join(tmpDir, "merged.mp3");
+    await runCommandAsync("ffmpeg", [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      listPath,
+      "-af",
+      PURE_STUDIO_AF,
+      "-c:a",
+      "libmp3lame",
+      "-b:a",
+      "192k",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      outMp3,
+    ]);
+    return await fs.readFile(outMp3);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 interface DualHostTurn {
   speaker: "Marcus" | "Devon";
   text: string;
@@ -308,7 +551,7 @@ interface Suite60MinModule {
   scene: TrainingScene;
 }
 
-const SUITE_MODULE_BLUEPRINTS: Array<{
+export const SUITE_MODULE_BLUEPRINTS: Array<{
   beatLabel: string;
   kicker: string;
   angle: string;
@@ -423,12 +666,13 @@ async function generateOneModule(
   episode: SuiteEpisode,
   moduleIdx: number,
   bp: (typeof SUITE_MODULE_BLUEPRINTS)[number],
-  targetWords = 1220
+  targetWords = 940
 ): Promise<Suite60MinModule> {
   const tier = getTierForEpisode(episode);
   const baseScene = episode.scenes[moduleIdx % episode.scenes.length];
+  const uniqueCase = getUniqueCaseExample(episode, moduleIdx);
 
-  const prompt = `You are the executive showrunner for Roseram Academy — a bold, high-energy, personality-driven dual-host masterclass podcast & video training studio for the 5-tier Roseram Product Suite:
+  const prompt = `You are the executive showrunner for Roseram Academy — a wildly charismatic, high-energy, personality-driven dual-host masterclass podcast & video training studio for the 5-tier Roseram Product Suite:
 - Spark ($25 one-time, 75% = $18.75 commission) — Basic: The AI Starter OS
 - Neural ($100 one-time, 75% = $75 commission) — Pro: Content, SEO & Media Engine
 - Agentic ($500 one-time, 75% = $375 commission) — Elite: Builder & Coding Studio
@@ -445,18 +689,25 @@ LESSON DETAILS:
 - Summary: "${episode.summary}"
 - Action Drill: "${episode.actionDrill}"
 - Workspace Prompt: "${episode.prompt}"
-- THIS MODULE (${bp.beatLabel}): ${bp.angle}
+- THIS CHAPTER (${bp.beatLabel}): ${bp.angle}
 
-HOSTS & VOICE ENERGY (CRITICAL — NEVER BORING OR MONOTONE!):
-- **Marcus**: Loud, unapologetic, charismatic, sharp, occasionally cocky high-ticket founder who calls out excuses brutally, drops unforgettable analogies, and pushes listeners to raise their standards immediately.
-- **Devon**: Fired-up, energetic, laughing, razor-sharp co-host who reacts with genuine excitement, challenges weak thinking, walks through exact dollar math, real-world sales stories, and concrete step-by-step moves.
+EXCLUSIVE REAL-WORLD CASE EXAMPLE FOR THIS EXACT CHAPTER ONLY (100% UNIQUE — DO NOT INVENT GENERIC CLICHÉ NAMES LIKE SARAH/JOHN/MIKE!):
+- Featured Operator: ${uniqueCase.operatorName} (City: ${uniqueCase.city}, Industry: ${uniqueCase.industry})
+- Starting Situation: ${uniqueCase.startingSituation}
+- Breakthrough Action: ${uniqueCase.breakthroughAction}
+- Measurable Result: ${uniqueCase.measurableResult}
+
+HOSTS & VOICE ENERGY (ENTHUSIASM, CHARISMA & PERSONALITY ABOVE EVERYTHING ELSE!):
+- **Marcus**: Magnetic, electrifying, warm, witty high-ticket founder who speaks with infectious energy, vivid storytelling, punchy humor, and unapologetic conviction that makes listeners lean forward.
+- **Devon**: Fired-up, razor-sharp, super-charismatic co-host bursting with genuine excitement, playful banter, quick reactions, exact dollar breakdowns, and concrete step-by-step plays.
 
 STRICT REQUIREMENTS:
-1. Write **${targetWords} to ${targetWords + 180} TOTAL SPOKEN WORDS** across **10 to 14 rapid-fire alternating dialogue turns** between Marcus and Devon (each turn ~85–135 words, lively back-and-forth conversational energy!).
-2. Pure natural spoken prose ONLY inside each turn's "text" — NO stage directions, NO brackets like [laughs], NO angle tags, NO markdown asterisks, NO bullet lists. Use natural spoken rhythm, rhetorical questions, exclamation marks, concrete stories, exact scripts, and real dollar math!
-3. Never repeat filler or pad artificially — pack every single turn with real coaching, vivid buyer stories, sales psychology, self-development toughness, and actionable scripts worthy of a $${tier.priceUsd.toLocaleString()} flagship product!
-4. Always write the brand name as "Roseram" or "Roseram.com" naturally.
-5. Return ONLY valid JSON matching this exact schema:
+1. Write **${targetWords} to ${targetWords + 160} TOTAL SPOKEN WORDS** across **10 to 14 lively alternating dialogue turns** between Marcus and Devon (each turn ~75–115 words, rapid charismatic back-and-forth energy!).
+2. Weave the exclusive case study above (${uniqueCase.operatorName} in ${uniqueCase.city}) naturally and vividly into this chapter so zero two lessons or chapters ever share the same real-world example or person!
+3. Pure natural spoken prose ONLY inside each turn's "text" — NO stage directions, NO brackets like [laughs], NO angle tags, NO markdown asterisks, NO bullet lists. Use natural spoken rhythm, rhetorical questions, exclamation marks, warm humor, exact scripts, and real dollar math!
+4. Never repeat filler or pad artificially — pack every single turn with real coaching worthy of a $${tier.priceUsd.toLocaleString()} flagship product!
+5. Always write the brand name as "Roseram" or "Roseram.com" naturally.
+6. Return ONLY valid JSON matching this exact schema:
 {
   "headline": "punchy 5-9 word slide headline",
   "subheadline": "crisp 8-15 word slide subheadline",
@@ -593,6 +844,253 @@ STRICT REQUIREMENTS:
     turns: normalizedTurns,
     scene,
   };
+}
+
+// ============================================================================
+// SEAMLESS 60+ MINUTE 12-CHAPTER STUDIO VOICEOVER ENGINE (ZERO STATIC!)
+// ============================================================================
+export interface StudioChapterManifestItem {
+  index: number;
+  beatLabel: string;
+  title: string;
+  angle: string;
+  caseStudy: UniqueCaseExample;
+  startSec: number;
+  durationSec: number;
+  cached: boolean;
+  audioUrl: string;
+  scriptUrl: string;
+}
+
+export interface StudioChaptersManifest {
+  slug: string;
+  episodeNumber: number;
+  title: string;
+  totalDurationSec: number;
+  chapters: StudioChapterManifestItem[];
+}
+
+export interface CachedChapterScript {
+  slug: string;
+  chapterIndex: number;
+  beatLabel: string;
+  headline: string;
+  subheadline: string;
+  caseStudy: UniqueCaseExample;
+  durationSec: number;
+  turns: DualHostTurn[];
+}
+
+const DEFAULT_CHAPTER_DURATION_SEC = 315; // 12 × 5m15s = 63:00 minimum full-length masterclass!
+const chapterAudioInFlight = new Map<string, Promise<{ mp3Path: string; durationSec: number }>>();
+
+function getChapterCachePaths(slug: string, chapterIndex: number) {
+  const safeSlug = slug.replace(/[^a-z0-9-]+/gi, "");
+  const dir = path.join(STUDIO_60M_CHAPTER_CACHE_DIR, safeSlug);
+  const idxPad = String(chapterIndex).padStart(2, "0");
+  return {
+    dir,
+    mp3Path: path.join(dir, `ch-${idxPad}.mp3`),
+    scriptPath: path.join(dir, `ch-${idxPad}.json`),
+  };
+}
+
+export function getStudioChaptersManifest(slug: string): StudioChaptersManifest {
+  const episode = ROSERAM_SUITE_EPISODES.find((e) => e.id === slug);
+  if (!episode) {
+    throw new Error(`Suite episode not found: ${slug}`);
+  }
+
+  let cursor = 0;
+  const chapters: StudioChapterManifestItem[] = SUITE_MODULE_BLUEPRINTS.map((bp, idx) => {
+    const { mp3Path } = getChapterCachePaths(slug, idx);
+    const cached = existsSync(mp3Path) && statSync(mp3Path).size > 8000;
+    const probed = cached ? probeMediaDurationSec(mp3Path) : 0;
+    const durationSec = probed > 30 ? probed : DEFAULT_CHAPTER_DURATION_SEC;
+    const caseStudy = getUniqueCaseExample(episode, idx);
+    const item: StudioChapterManifestItem = {
+      index: idx,
+      beatLabel: bp.beatLabel,
+      title: `${bp.beatLabel} — ${caseStudy.operatorName.split("·")[0].trim()}`,
+      angle: bp.angle,
+      caseStudy,
+      startSec: cursor,
+      durationSec,
+      cached,
+      audioUrl: `/api/suite/chapter-audio/${encodeURIComponent(slug)}/${idx}`,
+      scriptUrl: `/api/suite/chapter-script/${encodeURIComponent(slug)}/${idx}`,
+    };
+    cursor += durationSec;
+    return item;
+  });
+
+  return {
+    slug,
+    episodeNumber: episode.number,
+    title: episode.title,
+    totalDurationSec: Math.max(3660, cursor),
+    chapters,
+  };
+}
+
+export async function getStudioChapterScript(
+  slug: string,
+  chapterIndex: number
+): Promise<CachedChapterScript | null> {
+  if (chapterIndex < 0 || chapterIndex >= SUITE_MODULE_BLUEPRINTS.length) {
+    return null;
+  }
+  const { scriptPath } = getChapterCachePaths(slug, chapterIndex);
+  if (!existsSync(scriptPath)) return null;
+  try {
+    const raw = await fs.readFile(scriptPath, "utf8");
+    return JSON.parse(raw) as CachedChapterScript;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Produces (or serves from cache) one full ~5.2-minute crystal-clear, zero-static
+ * Marcus & Devon chapter MP3 (12 chapters = 62–66+ minutes per lesson across all 36 lessons).
+ */
+export async function ensureStudioChapterAudioMp3(
+  slug: string,
+  chapterIndex: number
+): Promise<{ mp3Path: string; durationSec: number }> {
+  const episode = ROSERAM_SUITE_EPISODES.find((e) => e.id === slug);
+  if (!episode) {
+    throw new Error(`Suite episode not found: ${slug}`);
+  }
+  if (chapterIndex < 0 || chapterIndex >= SUITE_MODULE_BLUEPRINTS.length) {
+    throw new Error(`Invalid chapter index: ${chapterIndex}`);
+  }
+
+  const { dir, mp3Path, scriptPath } = getChapterCachePaths(slug, chapterIndex);
+  if (existsSync(mp3Path) && statSync(mp3Path).size > 8000) {
+    const dur = probeMediaDurationSec(mp3Path) || DEFAULT_CHAPTER_DURATION_SEC;
+    return { mp3Path, durationSec: dur };
+  }
+
+  const key = `${slug}::${chapterIndex}`;
+  const existing = chapterAudioInFlight.get(key);
+  if (existing) return existing;
+
+  const job = (async () => {
+    await fs.mkdir(dir, { recursive: true });
+    const bp = SUITE_MODULE_BLUEPRINTS[chapterIndex];
+    const uniqueCase = getUniqueCaseExample(episode, chapterIndex);
+
+    // 1. Author ~940 spoken words (~5.25 min) of charismatic Marcus & Devon dialogue
+    //    grounded in this chapter's 100% unique real-world case study
+    const mod = await generateOneModule(episode, chapterIndex, bp, 940);
+
+    // 2. Synthesize turns in 4-turn multi-speaker dual-host batches on gemini-3.8-flash-tts
+    //    (parallel batches of 3 for blazing-fast, zero-static studio quality!)
+    const turnGroups: DualHostTurn[][] = [];
+    for (let i = 0; i < mod.turns.length; i += 4) {
+      turnGroups.push(mod.turns.slice(i, i + 4));
+    }
+
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), `roseram-ch-${slug.slice(0, 12)}-${chapterIndex}-`)
+    );
+    try {
+      const groupFiles: string[] = new Array(turnGroups.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < turnGroups.length) {
+          const gi = cursor++;
+          const buf = await synthesizeDualHostBatchMp3(turnGroups[gi]);
+          const p = path.join(tmpDir, `grp_${String(gi).padStart(2, "0")}.mp3`);
+          await fs.writeFile(p, buf);
+          groupFiles[gi] = p;
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(3, turnGroups.length) }, () => worker())
+      );
+
+      // Clean 0.14s pure digital silence spacer between multi-turn blocks
+      const spacerPath = path.join(tmpDir, "spacer.mp3");
+      await runCommandAsync("ffmpeg", [
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo",
+        "-t",
+        "0.14",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        spacerPath,
+      ]);
+
+      const concatEntries: string[] = [];
+      for (let i = 0; i < groupFiles.length; i++) {
+        concatEntries.push(`file '${groupFiles[i].replace(/'/g, "'\\''")}'`);
+        if (i < groupFiles.length - 1) {
+          concatEntries.push(`file '${spacerPath.replace(/'/g, "'\\''")}'`);
+        }
+      }
+      const listPath = path.join(tmpDir, "list.txt");
+      await fs.writeFile(listPath, concatEntries.join("\n"), "utf8");
+
+      const tmpFinalMp3 = path.join(dir, `ch-${String(chapterIndex).padStart(2, "0")}.${Date.now()}.tmp.mp3`);
+      await runCommandAsync("ffmpeg", [
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        listPath,
+        "-af",
+        PURE_STUDIO_AF,
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        tmpFinalMp3,
+      ]);
+
+      await fs.rename(tmpFinalMp3, mp3Path);
+      const durationSec = probeMediaDurationSec(mp3Path) || DEFAULT_CHAPTER_DURATION_SEC;
+
+      const scriptDoc: CachedChapterScript = {
+        slug,
+        chapterIndex,
+        beatLabel: bp.beatLabel,
+        headline: mod.headline,
+        subheadline: mod.subheadline,
+        caseStudy: uniqueCase,
+        durationSec,
+        turns: mod.turns,
+      };
+      await fs.writeFile(scriptPath, JSON.stringify(scriptDoc), "utf8");
+
+      return { mp3Path, durationSec };
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  })();
+
+  chapterAudioInFlight.set(key, job);
+  try {
+    return await job;
+  } finally {
+    chapterAudioInFlight.delete(key);
+  }
 }
 
 /**
@@ -883,128 +1381,84 @@ export async function buildSuite60MinMaster(
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `roseram-s60-${slug.slice(0, 18)}-`));
   try {
-    // 1. Author 12 high-energy dual-host modules (~11,200+ words = 61–67 minutes!)
+    // 1 & 2. Produce (or reuse cached) all 12 full zero-static studio chapters (~62–66+ min total)
     updateJob({
-      status: "scripting",
-      phaseLabel: "Writing 12-module dual-host masterclass screenplay (~11,200 words)…",
-      progressPct: 6,
+      status: "synthesizing",
+      phaseLabel: "Producing 12 full charismatic dual-host chapters (60+ min)…",
+      progressPct: 8,
     });
 
-    const modules: Suite60MinModule[] = new Array(SUITE_MODULE_BLUEPRINTS.length);
-    let modsDone = 0;
-    const totalBaseMods = SUITE_MODULE_BLUEPRINTS.length;
-    for (const batch of [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]]) {
+    const chapterMp3Paths: string[] = new Array(SUITE_MODULE_BLUEPRINTS.length);
+    const chapterDurations: number[] = new Array(SUITE_MODULE_BLUEPRINTS.length);
+    let doneCount = 0;
+
+    for (const batch of [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]]) {
       await Promise.all(
         batch.map(async (idx) => {
-          const mod = await generateOneModule(episode, idx, SUITE_MODULE_BLUEPRINTS[idx], 1080);
-          modules[idx] = mod;
-          modsDone++;
-          const wc = mod.turns.reduce((s, t) => s + t.text.split(/\s+/).length, 0);
-          log(`Ep ${String(episode.number).padStart(2, "0")} Module ${idx + 1}/${totalBaseMods} scripted (${wc} words, ${mod.turns.length} turns)`);
+          const res = await ensureStudioChapterAudioMp3(slug, idx);
+          chapterMp3Paths[idx] = res.mp3Path;
+          chapterDurations[idx] = res.durationSec;
+          doneCount++;
+          log(
+            `Ep ${String(episode.number).padStart(2, "0")} Chapter ${idx + 1}/12 ready (${Math.round(res.durationSec)}s)`
+          );
           updateJob({
-            phaseLabel: `Authoring dual-host screenplay (${modsDone}/${totalBaseMods} modules)…`,
-            progressPct: Math.round(6 + (modsDone / totalBaseMods) * 18),
+            status: "synthesizing",
+            phaseLabel: `Producing zero-static studio chapters (${doneCount}/12)…`,
+            progressPct: Math.round(8 + (doneCount / 12) * 68),
           });
         })
       );
     }
 
-    // 2. Synthesize all Marcus & Devon turns in parallel (8 workers)
-    updateJob({
-      status: "synthesizing",
-      phaseLabel: "Recording Marcus & Devon dual-host broadcast audio…",
-      progressPct: 26,
-    });
-
-    interface TurnTask {
-      moduleIdx: number;
-      globalIdx: number;
-      speaker: "Marcus" | "Devon";
-      text: string;
-    }
-
-    const tasks: TurnTask[] = [];
-    const turnFiles: string[] = [];
-    const turnDurations: number[] = [];
-
-    const synthBatch = async (startModIdx: number) => {
-      const startTaskIdx = tasks.length;
-      for (let m = startModIdx; m < modules.length; m++) {
-        for (const t of modules[m].turns) {
-          tasks.push({
-            moduleIdx: m,
-            globalIdx: tasks.length,
-            speaker: t.speaker,
-            text: t.text,
-          });
-        }
-      }
-
-      let cursor = startTaskIdx;
-      let done = startTaskIdx;
-      const worker = async () => {
-        while (cursor < tasks.length) {
-          const idx = cursor++;
-          const task = tasks[idx];
-          const outMp3 = path.join(tmpDir, `turn_${String(idx).padStart(4, "0")}.mp3`);
-          const buf = await synthesizeDualHostTurnMp3(task.speaker, task.text);
-          await fs.writeFile(outMp3, buf);
-          turnFiles[idx] = outMp3;
-          turnDurations[idx] = probeMediaDurationSec(outMp3) || 32;
-          done++;
-          if (done % 6 === 0 || done === tasks.length) {
-            updateJob({
-              phaseLabel: `Recording Marcus & Devon (${done}/${tasks.length} vocal turns)…`,
-              progressPct: Math.round(26 + (done / tasks.length) * 52),
-            });
-          }
-        }
-      };
-      await Promise.all(Array.from({ length: 8 }, () => worker()));
-    };
-
-    await synthBatch(0);
-
-    // Guarantee minimum 60+ minutes (3,620s+) by adding bonus live clinic module(s) if needed
-    let rawAudioSec = turnDurations.reduce((a, b) => a + b, 0);
+    // Guarantee strictly >= 60+ minutes (3,620s+) by adding bonus clinic(s) if needed
+    let rawAudioSec = chapterDurations.reduce((a, b) => a + b, 0);
     let bonusCount = 0;
-    while (rawAudioSec < 3620 && bonusCount < 6) {
+    while (rawAudioSec < 3620 && bonusCount < 4) {
       const deficitSec = Math.max(240, 3690 - rawAudioSec);
-      const neededWords = Math.min(1600, Math.max(600, Math.round((deficitSec / 60) * 165)));
+      const neededWords = Math.min(1400, Math.max(600, Math.round((deficitSec / 60) * 165)));
       log(`Ep ${episode.number} at ${Math.round(rawAudioSec)}s (< 3620s) — authoring Bonus Clinic #${bonusCount + 1} (~${neededWords} words)…`);
       updateJob({
-        phaseLabel: `Adding Bonus Live Coaching Clinic to guarantee 60+ min…`,
+        phaseLabel: "Adding Bonus Live Coaching Clinic to guarantee 60+ min…",
         progressPct: 79,
       });
       const bonusBp = {
-        beatLabel: `0${modules.length + 1} · Bonus Clinic`,
+        beatLabel: `${String(13 + bonusCount).padStart(2, "0")} · Bonus Clinic`,
         kicker: `60-MIN MASTERCLASS · BONUS CLINIC ${bonusCount + 1}`,
         angle:
           bonusCount === 0
-            ? "Live Hot-Seat Coaching Clinic: Real Student Case Studies, High-Ticket Call Teardowns, and Turning Excuses Into Immediate Revenue"
+            ? "Live Hot-Seat Coaching Clinic: Real Operator Breakthroughs, High-Ticket Call Teardowns, and Turning Excuses Into Immediate Revenue"
             : "Final Accountability Summit: Exact 90-Day Milestones, Daily Energy Rituals, and Refusing to Settle for an Average Life",
         layout: (bonusCount === 0 ? "before-after" : "practice-challenge") as TrainingScene["layout"],
       };
-      const startMod = modules.length;
-      const bonusMod = await generateOneModule(episode, startMod, bonusBp, neededWords);
-      modules.push(bonusMod);
-      await synthBatch(startMod);
-      rawAudioSec = turnDurations.reduce((a, b) => a + b, 0);
+      const bonusMod = await generateOneModule(episode, 12 + bonusCount, bonusBp, neededWords);
+      const bonusGroups: DualHostTurn[][] = [];
+      for (let i = 0; i < bonusMod.turns.length; i += 4) {
+        bonusGroups.push(bonusMod.turns.slice(i, i + 4));
+      }
+      for (let gi = 0; gi < bonusGroups.length; gi++) {
+        const buf = await synthesizeDualHostBatchMp3(bonusGroups[gi]);
+        const p = path.join(tmpDir, `bonus_${bonusCount}_${gi}.mp3`);
+        await fs.writeFile(p, buf);
+        chapterMp3Paths.push(p);
+        const d = probeMediaDurationSec(p) || 120;
+        chapterDurations.push(d);
+      }
+      rawAudioSec = chapterDurations.reduce((a, b) => a + b, 0);
       bonusCount++;
     }
 
     log(
-      `Ep ${String(episode.number).padStart(2, "0")} audio synthesized: ${tasks.length} dual-host turns, ${Math.round(rawAudioSec)}s (${(rawAudioSec / 60).toFixed(1)} min)`
+      `Ep ${String(episode.number).padStart(2, "0")} audio complete: ${chapterMp3Paths.length} studio chapters, ${Math.round(rawAudioSec)}s (${(rawAudioSec / 60).toFixed(1)} min)`
     );
 
-    // 3. Concatenate + broadcast master audio to compact 22.05kHz 20k AAC-LC (~9 MB/hr, ultra-clear speech)
+    // 3. Concatenate + pure zero-static broadcast mastering (NO afftdn, NO dynaudnorm, NO single-pass loudnorm!)
     updateJob({
       status: "rendering",
-      phaseLabel: "Mastering 60+ minute dual-host broadcast audio…",
+      phaseLabel: "Mastering 60+ minute zero-static studio audio…",
       progressPct: 82,
     });
 
-    // Generate a 0.16s silence spacer for crisp natural turn transitions
     const spacerPath = path.join(tmpDir, "spacer.mp3");
     await runCommandAsync("ffmpeg", [
       "-y",
@@ -1013,20 +1467,20 @@ export async function buildSuite60MinMaster(
       "-f",
       "lavfi",
       "-i",
-      "anullsrc=r=24000:cl=mono",
+      "anullsrc=r=48000:cl=stereo",
       "-t",
-      "0.16",
+      "0.35",
       "-c:a",
       "libmp3lame",
       "-b:a",
-      "96k",
+      "192k",
       spacerPath,
     ]);
 
     const concatAudioEntries: string[] = [];
-    for (let i = 0; i < turnFiles.length; i++) {
-      concatAudioEntries.push(`file '${turnFiles[i].replace(/'/g, "'\\''")}'`);
-      if (i < turnFiles.length - 1) {
+    for (let i = 0; i < chapterMp3Paths.length; i++) {
+      concatAudioEntries.push(`file '${chapterMp3Paths[i].replace(/'/g, "'\\''")}'`);
+      if (i < chapterMp3Paths.length - 1) {
         concatAudioEntries.push(`file '${spacerPath.replace(/'/g, "'\\''")}'`);
       }
     }
@@ -1047,15 +1501,15 @@ export async function buildSuite60MinMaster(
       "-i",
       audioListPath,
       "-af",
-      "highpass=f=65,equalizer=f=220:t=q:w=1.2:g=2,equalizer=f=3200:t=q:w=1.0:g=2.5,dynaudnorm=f=140:g=13:p=0.92:m=6,alimiter=limit=0.95",
+      PURE_STUDIO_AF,
       "-c:a",
       "aac",
       "-b:a",
-      "20k",
+      "128k",
       "-ar",
-      "22050",
+      "48000",
       "-ac",
-      "1",
+      "2",
       "-movflags",
       "+faststart",
       masteredAudioPath,
@@ -1136,25 +1590,95 @@ async function processQueueLoop() {
       const ep = ROSERAM_SUITE_EPISODES.find((e) => e.id === nextSlug);
       if (!ep) continue;
 
+      const driveCfg = activeDrivePublishConfig;
+      const isDriveMode = Boolean(driveCfg);
+
       activeSuiteJob = {
         slug: ep.id,
         episodeNumber: ep.number,
         tierName: ep.tierName,
         lessonTitle: ep.title,
         status: "scripting",
-        phaseLabel: "Starting 60+ minute dual-host master build…",
+        phaseLabel: isDriveMode
+          ? "Starting 1080p 60m production → Google Drive publish…"
+          : "Starting 60+ minute dual-host master build…",
         progressPct: 2,
+        drivePublishMode: isDriveMode,
+        driveAuthExpired: false,
         updatedAt: new Date().toISOString(),
       };
 
       try {
-        await buildSuite60MinMaster(ep.id);
-      } catch (err) {
+        let localRecord = getSuiteMasterRecord(ep.id);
+        if (!localRecord || !localRecord.is60MinMaster) {
+          localRecord = await buildSuite60MinMaster(ep.id);
+        }
+
+        if (driveCfg && !cancelRequested) {
+          const resolvedFile = resolveSuiteMasterFilePath(ep.id);
+          if (!resolvedFile) {
+            throw new Error("Rendered 1080p .MP4 file missing before Google Drive upload.");
+          }
+
+          activeSuiteJob = {
+            ...activeSuiteJob,
+            status: "uploading",
+            phaseLabel: "Uploading 1920×1080 master to Google Drive & wiring embed…",
+            progressPct: 96,
+            drivePublishMode: true,
+            updatedAt: new Date().toISOString(),
+          };
+
+          const uploaded = await uploadMp4ToGoogleDrive({
+            token: driveCfg.token,
+            slug: ep.id,
+            filePath: resolvedFile.filePath,
+            durationSec: localRecord.durationSec || ep.durationSec,
+          });
+
+          if (driveCfg.clearLocalAfterUpload) {
+            clearRuntimeSuiteMasters(ep.id);
+          }
+
+          activeSuiteJob = {
+            ...activeSuiteJob,
+            status: "done",
+            phaseLabel: `Published Lesson ${String(ep.number).padStart(2, "0")} to Google Drive 1080p (${uploaded.record.name})`,
+            progressPct: 100,
+            durationSec: uploaded.record.durationSec,
+            sizeBytes: uploaded.record.sizeBytes,
+            drivePublishMode: true,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      } catch (err: unknown) {
+        const status = (err as { status?: number })?.status;
+        const msg = err instanceof Error ? err.message : "Lesson pipeline failed.";
         console.error(`[Suite60m Queue Error] ${ep.id}:`, err);
+        if (driveCfg && (status === 401 || /expired|sign in again/i.test(msg))) {
+          // Put lesson back at front of queue & pause cleanly so user can reconnect Drive and resume
+          pendingQueue.unshift(ep.id);
+          activeDrivePublishConfig = null;
+          activeSuiteJob = {
+            slug: ep.id,
+            episodeNumber: ep.number,
+            tierName: ep.tierName,
+            lessonTitle: ep.title,
+            status: "error",
+            phaseLabel: "Google Drive session expired — reconnect Google Drive to resume remaining lessons.",
+            error: "Google Drive session expired — reconnect Google Drive to resume.",
+            progressPct: 95,
+            drivePublishMode: true,
+            driveAuthExpired: true,
+            updatedAt: new Date().toISOString(),
+          };
+          break;
+        }
       }
     }
   } finally {
     isProcessingQueue = false;
+    activeDrivePublishConfig = null;
     if (cancelRequested) {
       pendingQueue = [];
       cancelRequested = false;
@@ -1174,7 +1698,43 @@ export function enqueueSuite60MinBuilds(slugs: string[]) {
       activeSuiteJob.slug === s &&
       (activeSuiteJob.status === "scripting" ||
         activeSuiteJob.status === "synthesizing" ||
-        activeSuiteJob.status === "rendering");
+        activeSuiteJob.status === "rendering" ||
+        activeSuiteJob.status === "uploading");
+    if (!alreadyActive && !pendingQueue.includes(s)) {
+      pendingQueue.push(s);
+    }
+  }
+
+  void processQueueLoop();
+  return getSuiteMastersState();
+}
+
+export function enqueueDrivePublishBuilds(
+  slugs: string[],
+  accessToken: string,
+  options?: { clearLocalAfterUpload?: boolean }
+) {
+  const published = readPublishedDriveEmbeds();
+  const validSlugs = slugs.filter(
+    (s) => ROSERAM_SUITE_EPISODES.some((e) => e.id === s) && !published[s]
+  );
+  if (validSlugs.length === 0) {
+    throw new Error("All selected lessons are already published and embedded from Google Drive.");
+  }
+
+  activeDrivePublishConfig = {
+    token: accessToken,
+    clearLocalAfterUpload: options?.clearLocalAfterUpload !== false,
+  };
+
+  for (const s of validSlugs) {
+    const alreadyActive =
+      activeSuiteJob &&
+      activeSuiteJob.slug === s &&
+      (activeSuiteJob.status === "scripting" ||
+        activeSuiteJob.status === "synthesizing" ||
+        activeSuiteJob.status === "rendering" ||
+        activeSuiteJob.status === "uploading");
     if (!alreadyActive && !pendingQueue.includes(s)) {
       pendingQueue.push(s);
     }
@@ -1187,5 +1747,6 @@ export function enqueueSuite60MinBuilds(slugs: string[]) {
 export function cancelSuite60MinQueue() {
   cancelRequested = true;
   pendingQueue = [];
+  activeDrivePublishConfig = null;
   return getSuiteMastersState();
 }

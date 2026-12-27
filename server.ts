@@ -15,8 +15,12 @@ import {
   getSuiteMastersState,
   resolveSuiteMasterFilePath,
   enqueueSuite60MinBuilds,
+  enqueueDrivePublishBuilds,
   cancelSuite60MinQueue,
   clearRuntimeSuiteMasters,
+  getStudioChaptersManifest,
+  ensureStudioChapterAudioMp3,
+  getStudioChapterScript,
 } from "./src/lib/suiteMasterEngine.ts";
 import {
   getDeepDiveStudioState,
@@ -26,6 +30,14 @@ import {
   saveYouTubeEmbed,
   removeYouTubeEmbed,
 } from "./src/lib/trainingDeepDiveEngine.ts";
+import {
+  extractBearerToken,
+  readPublishedDriveEmbeds,
+  listGoogleDriveLessonLibrary,
+  uploadMp4ToGoogleDrive,
+  deleteFileFromGoogleDrive,
+  saveManualDriveEmbedLink,
+} from "./src/lib/googleDriveServer.ts";
 
 dotenv.config();
 
@@ -267,8 +279,8 @@ async function startServer() {
             typeof turn.style === "string" && turn.style.trim()
               ? turn.style.trim().slice(0, 220)
               : speaker === "Marcus"
-                ? "Loud, bold, charismatic, high-conviction founder with intense energy"
-                : "Enthusiastic, sharp, unapologetic co-host with punchy rhythm";
+                ? "Crystal-clear studio condenser microphone, zero background noise, charismatic founder speaking with warm enthusiasm and high conviction"
+                : "Crystal-clear studio condenser microphone, zero background noise, sharp charismatic co-host speaking with genuine excitement and bright energy";
           const spoken = applyBrandPronunciation(
             String(turn.text ?? "").trim().slice(0, 900)
           );
@@ -347,9 +359,12 @@ async function startServer() {
             ] as never,
             response_format: { type: "audio" },
             generation_config: {
-              speech_config: {
-                voice,
-              } as never,
+              speech_config: [
+                {
+                  language: "en-US",
+                  voice,
+                },
+              ] as never,
             },
             store: false,
           });
@@ -376,10 +391,10 @@ async function startServer() {
           ffmpegArgs.push("-i", f);
         }
         const filterInputs = turnFiles
-          .map((_, idx) => `[${idx}:a]aresample=24000,aformat=channel_layouts=mono[a${idx}]`)
+          .map((_, idx) => `[${idx}:a]aresample=48000,aformat=channel_layouts=stereo[a${idx}]`)
           .join(";");
         const concatRefs = turnFiles.map((_, idx) => `[a${idx}]`).join("");
-        const filterComplex = `${filterInputs};${concatRefs}concat=n=${turnFiles.length}:v=0:a=1,highpass=f=65,loudnorm=I=-16:TP=-1.5:LRA=11[out]`;
+        const filterComplex = `${filterInputs};${concatRefs}concat=n=${turnFiles.length}:v=0:a=1,aresample=resampler=soxr:precision=28:osr=48000,highpass=f=55[out]`;
 
         await new Promise<void>((resolve, reject) => {
           const proc = spawn(
@@ -392,9 +407,9 @@ async function startServer() {
               "-map",
               "[out]",
               "-ar",
-              "24000",
+              "48000",
               "-ac",
-              "1",
+              "2",
               outWav,
             ],
             { stdio: ["ignore", "ignore", "pipe"] }
@@ -676,6 +691,151 @@ async function startServer() {
     return res.json({ ...result, state: getSuiteMastersState() });
   });
 
+  // =========================================================================
+  // GOOGLE DRIVE 1080P HOSTING & EMBEDDED STREAMING API (Bearer Token Auth)
+  // =========================================================================
+  app.get("/api/drive/embeds", (_req, res) => {
+    return res.json({ files: readPublishedDriveEmbeds() });
+  });
+
+  app.get("/api/drive/library", async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      return res.status(401).json({ error: "Sign in with Google to access Google Drive." });
+    }
+    try {
+      const library = await listGoogleDriveLessonLibrary(token);
+      return res.json(library);
+    } catch (err: unknown) {
+      const status =
+        typeof (err as { status?: number })?.status === "number"
+          ? (err as { status: number }).status
+          : 500;
+      return res.status(status).json({
+        error: err instanceof Error ? err.message : "Could not list Google Drive library.",
+      });
+    }
+  });
+
+  app.post("/api/drive/upload/:slug", async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      return res.status(401).json({ error: "Sign in with Google to upload to Google Drive." });
+    }
+    const slug = req.params.slug;
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Product suite lesson not found." });
+    }
+    const found = resolveSuiteVideoAsset(slug);
+    if (!found) {
+      return res.status(404).json({
+        error: "Render the 1080p 60-min .MP4 master first before uploading to Google Drive.",
+      });
+    }
+    try {
+      const mastersState = getSuiteMastersState();
+      const rec = mastersState.records[slug];
+      const overwriteFileId =
+        typeof req.body?.overwriteFileId === "string" && req.body.overwriteFileId.trim()
+          ? req.body.overwriteFileId.trim()
+          : undefined;
+      const clearLocalAfterUpload = Boolean(req.body?.clearLocalAfterUpload);
+
+      const uploaded = await uploadMp4ToGoogleDrive({
+        token,
+        slug,
+        filePath: found.filePath,
+        durationSec: rec?.durationSec || 3660,
+        overwriteFileId,
+      });
+
+      if (clearLocalAfterUpload) {
+        clearRuntimeSuiteMasters(slug);
+      }
+
+      return res.json({
+        ok: true,
+        ...uploaded,
+        mastersState: getSuiteMastersState(),
+      });
+    } catch (err: unknown) {
+      const status =
+        typeof (err as { status?: number })?.status === "number"
+          ? (err as { status: number }).status
+          : 500;
+      return res.status(status).json({
+        error: err instanceof Error ? err.message : "Google Drive upload failed.",
+      });
+    }
+  });
+
+  app.post("/api/drive/publish-queue", (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      return res.status(401).json({ error: "Sign in with Google to publish lessons to Google Drive." });
+    }
+    const rawSlugs = Array.isArray(req.body?.slugs) ? req.body.slugs : [];
+    const slugs = rawSlugs
+      .map((s: unknown) => String(s))
+      .filter((s: string) => SUITE_EPISODE_SLUGS.has(s));
+    if (slugs.length === 0) {
+      return res.status(400).json({ error: "Provide at least one lesson to publish to Google Drive." });
+    }
+    try {
+      const clearLocalAfterUpload = req.body?.clearLocalAfterUpload !== false;
+      const state = enqueueDrivePublishBuilds(slugs, token, { clearLocalAfterUpload });
+      return res.status(202).json({ ok: true, queuedCount: slugs.length, state });
+    } catch (err: unknown) {
+      return res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Could not start Google Drive publish pipeline.",
+      });
+    }
+  });
+
+  app.post("/api/drive/link/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    const fileId = typeof req.body?.fileId === "string" ? req.body.fileId : "";
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Product suite lesson not found." });
+    }
+    try {
+      const record = await saveManualDriveEmbedLink({ slug, fileId });
+      return res.json({ ok: true, record, files: readPublishedDriveEmbeds() });
+    } catch (err: unknown) {
+      const status =
+        typeof (err as { status?: number })?.status === "number"
+          ? (err as { status: number }).status
+          : 400;
+      return res.status(status).json({
+        error: err instanceof Error ? err.message : "Could not save Google Drive link.",
+      });
+    }
+  });
+
+  app.delete("/api/drive/file/:fileId", async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      return res.status(401).json({ error: "Sign in with Google to delete files from Google Drive." });
+    }
+    const fileId = req.params.fileId;
+    const slug = typeof req.query.slug === "string" ? req.query.slug : undefined;
+    try {
+      await deleteFileFromGoogleDrive({ token, fileId, slug });
+      return res.json({ ok: true, files: readPublishedDriveEmbeds() });
+    } catch (err: unknown) {
+      const status =
+        typeof (err as { status?: number })?.status === "number"
+          ? (err as { status: number }).status
+          : 500;
+      return res.status(status).json({
+        error: err instanceof Error ? err.message : "Could not delete file from Google Drive.",
+      });
+    }
+  });
+
   app.get("/api/suite/video/stream/:slug", async (req, res) => {
     const found = resolveSuiteVideoAsset(req.params.slug);
     if (!found) {
@@ -702,14 +862,311 @@ async function startServer() {
     );
   });
 
-  app.get("/api/suite/audio/stream/:slug", async (req, res) => {
+  // On-demand, zero-static charismatic Marcus & Devon studio voiceovers cached in os.tmpdir()
+  const voiceoverCacheDir = path.join(os.tmpdir(), "roseram-studio-voiceovers");
+  const voiceoverInFlight = new Map<string, Promise<string>>();
+
+  const ensureStudioVoiceoverMp3 = async (slug: string): Promise<string> => {
+    const ep = ROSERAM_SUITE_EPISODES.find((e) => e.id === slug);
+    if (!ep) {
+      throw new Error("Lesson not found.");
+    }
+    const safeKey = `studio-v4-${slug.replace(/[^a-zA-Z0-9_-]+/g, "-")}`;
+    const targetPath = path.join(voiceoverCacheDir, `${safeKey}.mp3`);
+    if (existsSync(targetPath)) return targetPath;
+
+    const existing = voiceoverInFlight.get(safeKey);
+    if (existing) return existing;
+
+    const job = (async () => {
+      await fs.mkdir(voiceoverCacheDir, { recursive: true });
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "roseram-vo-"));
+      try {
+        const charismaticInput = ep.dialogue.map((turn, idx) => {
+          const speaker = turn.speaker === "Devon" ? "Devon" : "Marcus";
+          const baseStyle = (turn.style?.trim() || "").replace(/\b(loud|booming|shouting)\b/gi, "enthusiastic");
+          const boostedStyle =
+            speaker === "Marcus"
+              ? `Crystal-clear studio condenser microphone, zero background noise, charismatic founder radiating warm enthusiasm, humor, and magnetic conviction — ${baseStyle}`
+              : `Crystal-clear studio condenser microphone, zero background noise, sharp charismatic co-host speaking with genuine excitement, bright personality, and crisp diction — ${baseStyle}`;
+          const spoken = applyBrandPronunciation(turn.text.trim());
+          const withBreath =
+            idx === 0 && !spoken.includes("<breath>") ? `<breath> ${spoken}` : spoken;
+          return {
+            type: "text" as const,
+            text: `${speaker}: ${withBreath}`,
+            annotations: [
+              {
+                type: "speech_metadata" as const,
+                speaker,
+                style: boostedStyle.slice(0, 260),
+              },
+            ],
+          };
+        });
+
+        let rawWavPath: string | null = null;
+
+        // 1. Primary: Flagship Gemini 3.8 Flash TTS (genuine dual-host charisma, laughter & backchanneling)
+        if (process.env.GEMINI_API_KEY) {
+          try {
+            const interaction = await audioAi.interactions.create({
+              model: "gemini-3.8-flash-tts",
+              input: charismaticInput as never,
+              response_format: { type: "audio" },
+              generation_config: {
+                speech_config: {
+                  speakers: [
+                    { speaker: "Marcus", voice: "Fenrir" },
+                    { speaker: "Devon", voice: "Puck" },
+                  ],
+                } as never,
+              },
+              store: false,
+            });
+            const outAudio = (
+              interaction as unknown as { output_audio?: { data?: string } }
+            ).output_audio;
+            if (outAudio?.data) {
+              const wavBuf = Buffer.from(outAudio.data, "base64");
+              if (wavBuf.length > 4000) {
+                rawWavPath = path.join(tmpDir, "dual_host.wav");
+                await fs.writeFile(rawWavPath, wavBuf);
+              }
+            }
+          } catch (primaryErr) {
+            console.warn(
+              `[Studio Voiceover] Primary gemini-3.8-flash-tts fallback for ${slug}:`,
+              primaryErr instanceof Error ? primaryErr.message : primaryErr
+            );
+          }
+
+          // 2. Fallback: Turn-by-turn Gemini 3.8 Flash Lite TTS with vibrant charismatic styles
+          if (!rawWavPath) {
+            const turnFiles: string[] = [];
+            for (let i = 0; i < ep.dialogue.length; i++) {
+              const turn = ep.dialogue[i];
+              const speaker = turn.speaker === "Devon" ? "Devon" : "Marcus";
+              const voice = speaker === "Devon" ? "Puck" : "Fenrir";
+              const style =
+                speaker === "Marcus"
+                  ? "Crystal-clear studio condenser microphone, zero background noise, charismatic founder speaking with contagious enthusiasm, warm humor, and crisp diction"
+                  : "Crystal-clear studio condenser microphone, zero background noise, witty charismatic co-host speaking with genuine excitement and bright delivery";
+              const cleanSpoken = applyBrandPronunciation(turn.text)
+                .replace(/<[^>]+>/g, " ")
+                .replace(/\|[^|]+\|/g, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+              const turnRes = await audioAi.interactions.create({
+                model: "gemini-3.8-flash-lite-tts",
+                input: [
+                  {
+                    type: "text" as const,
+                    text: cleanSpoken,
+                    annotations: [{ type: "speech_metadata" as const, style }],
+                  },
+                ] as never,
+                response_format: { type: "audio" },
+                generation_config: {
+                  speech_config: [{ language: "en-US", voice }] as never,
+                },
+                store: false,
+              });
+              const turnAudio = (
+                turnRes as unknown as { output_audio?: { data?: string } }
+              ).output_audio;
+              if (turnAudio?.data) {
+                const p = path.join(tmpDir, `turn-${String(i).padStart(2, "0")}.wav`);
+                await fs.writeFile(p, Buffer.from(turnAudio.data, "base64"));
+                turnFiles.push(p);
+              }
+            }
+
+            if (turnFiles.length > 0) {
+              rawWavPath = path.join(tmpDir, "stitched.wav");
+              const ffInputs: string[] = [];
+              for (const f of turnFiles) ffInputs.push("-i", f);
+              const fMap = turnFiles
+                .map((_, idx) => `[${idx}:a]aresample=48000,aformat=channel_layouts=stereo[a${idx}]`)
+                .join(";");
+              const refs = turnFiles.map((_, idx) => `[a${idx}]`).join("");
+              await new Promise<void>((resolve, reject) => {
+                const proc = spawn(
+                  "ffmpeg",
+                  [
+                    "-y",
+                    "-v",
+                    "error",
+                    ...ffInputs,
+                    "-filter_complex",
+                    `${fMap};${refs}concat=n=${turnFiles.length}:v=0:a=1[out]`,
+                    "-map",
+                    "[out]",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    rawWavPath!,
+                  ],
+                  { stdio: ["ignore", "ignore", "pipe"] }
+                );
+                let stderr = "";
+                proc.stderr.on("data", (d: Buffer) => {
+                  stderr = (stderr + d.toString()).slice(-500);
+                });
+                proc.on("error", reject);
+                proc.on("close", (code) =>
+                  code === 0 ? resolve() : reject(new Error(`Voiceover stitch failed (${code}): ${stderr}`))
+                );
+              });
+            }
+          }
+        }
+
+        if (!rawWavPath) {
+          throw new Error(
+            "GEMINI_API_KEY is required to produce studio voiceovers. Please configure your API key in Settings > Secrets."
+          );
+        }
+
+        // Pure zero-static studio mastering to crisp 48kHz stereo 192kbps MP3 (NO afftdn, NO single-pass loudnorm!)
+        const tmpOut = path.join(voiceoverCacheDir, `${safeKey}.${Date.now()}.tmp.mp3`);
+        await new Promise<void>((resolve, reject) => {
+          const proc = spawn(
+            "ffmpeg",
+            [
+              "-y",
+              "-v",
+              "error",
+              "-i",
+              rawWavPath!,
+              "-af",
+              "aresample=resampler=soxr:precision=28:osr=48000,highpass=f=55",
+              "-c:a",
+              "libmp3lame",
+              "-b:a",
+              "192k",
+              "-ar",
+              "48000",
+              "-ac",
+              "2",
+              tmpOut,
+            ],
+            { stdio: ["ignore", "ignore", "pipe"] }
+          );
+          let stderr = "";
+          proc.stderr.on("data", (d: Buffer) => {
+            stderr = (stderr + d.toString()).slice(-500);
+          });
+          proc.on("error", reject);
+          proc.on("close", (code) =>
+            code === 0 ? resolve() : reject(new Error(`Voiceover master failed (${code}): ${stderr}`))
+          );
+        });
+
+        await fs.rename(tmpOut, targetPath);
+        return targetPath;
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    })();
+
+    voiceoverInFlight.set(safeKey, job);
+    try {
+      return await job;
+    } finally {
+      voiceoverInFlight.delete(safeKey);
+    }
+  };
+
+  app.get("/api/suite/chapters/:slug", (req, res) => {
     const slug = req.params.slug;
-    const found = resolveSuiteVideoAsset(slug);
-    if (!found) {
-      return res.status(404).json({ error: "Product suite episode audio not found." });
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Lesson not found." });
     }
     try {
-      const mp3Path = await ensureExtractedMp3(`suite-v2-${slug}-${found.filename}`, found.filePath);
+      return res.json(getStudioChaptersManifest(slug));
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : "Could not load lesson chapters.",
+      });
+    }
+  });
+
+  app.get("/api/suite/chapter-audio/:slug/:chapterIndex", async (req, res) => {
+    const slug = req.params.slug;
+    const chapterIndex = Number(req.params.chapterIndex);
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Lesson not found." });
+    }
+    if (!Number.isInteger(chapterIndex) || chapterIndex < 0 || chapterIndex > 11) {
+      return res.status(400).json({ error: "Chapter index must be between 0 and 11." });
+    }
+    try {
+      const { mp3Path } = await ensureStudioChapterAudioMp3(slug, chapterIndex);
+      return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
+    } catch (err: unknown) {
+      console.error(`[Studio Chapter Audio Error] ${slug} ch=${chapterIndex}:`, err);
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Could not produce studio chapter voiceover.",
+      });
+    }
+  });
+
+  app.get("/api/suite/chapter-script/:slug/:chapterIndex", async (req, res) => {
+    const slug = req.params.slug;
+    const chapterIndex = Number(req.params.chapterIndex);
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Lesson not found." });
+    }
+    if (!Number.isInteger(chapterIndex) || chapterIndex < 0 || chapterIndex > 11) {
+      return res.status(400).json({ error: "Chapter index must be between 0 and 11." });
+    }
+    try {
+      const script = await getStudioChapterScript(slug, chapterIndex);
+      if (!script) {
+        return res.status(404).json({ error: "Chapter script not generated yet." });
+      }
+      return res.json(script);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : "Could not load chapter script.",
+      });
+    }
+  });
+
+  app.get("/api/suite/voiceover/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Lesson not found." });
+    }
+    try {
+      const mp3Path = await ensureStudioVoiceoverMp3(slug);
+      return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
+    } catch (err: unknown) {
+      console.error("[Studio Voiceover Error]", err);
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Could not produce studio voiceover.",
+      });
+    }
+  });
+
+  app.get("/api/suite/audio/stream/:slug", async (req, res) => {
+    const slug = req.params.slug;
+    if (!SUITE_EPISODE_SLUGS.has(slug)) {
+      return res.status(404).json({ error: "Product suite episode audio not found." });
+    }
+    const found = resolveSuiteVideoAsset(slug);
+    try {
+      const mp3Path = found
+        ? await ensureExtractedMp3(`suite-v3-${slug}-${found.filename}`, found.filePath)
+        : await ensureStudioVoiceoverMp3(slug);
       return streamMediaWithRanges(req, res, mp3Path, "audio/mpeg");
     } catch (err) {
       console.error("[Suite Audio Extract Error]", err);
